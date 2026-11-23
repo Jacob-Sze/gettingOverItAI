@@ -369,13 +369,17 @@ Run finished: 200 episodes this run
 ### Charts while training is still running
 
 ```bat
-python -m agent.plot_learning runs\from_start
+python -m agent.plot_learning runs\path
 ```
 
+It starts with `Read N episodes from <path>` so you can see which file it used.
+
 This reads `episodes.csv` (written after every episode, so it works on a run that is still going,
-was stopped with Ctrl+C or crashed) and writes `runs\from_start\learning_curves.png`: the share
-of recent episodes that succeed, die or hit the step cap, best progress, and return, with green
-lines where the curriculum stage advanced. It also prints a text summary with the first
+was stopped with Ctrl+C or crashed) and writes `runs\path\learning_curves.png`: the share
+of recent episodes that succeed, die or hit the step cap, best progress, return, and the training loss (dots per episode plus a rolling average), with green
+lines where the curriculum stage advanced. The loss is also written on its own as `loss_curve.png`
+(skipped until some episode has a loss, because learning starts after the first 1,000 steps). It
+also prints a text summary with the first
 success/death/step cap. `--window 30` changes the smoothing and `--show` opens a window. It needs
 `pip install matplotlib` (included in `requirements.txt`). A half-written last row is skipped, and a
 run with just one episode still plots.
@@ -458,7 +462,7 @@ game uses it (`--points other.txt` uses another file, and `--section s01` still 
 section). It prints `Read 50 points: (-44.30, -2.40), ..., (24.20, 47.20) from path.txt`, so check that
 count and the first and last points before you let it run.
 
-The run goes to `runs\from_start\`. The points are the route's waypoints, so progress is measured
+The run goes to `runs\path\` (named after the points file; `--section s01` uses `runs\s01\`, and `--run-dir` overrides either). The points are the route's waypoints, so progress is measured
 along the whole route from point 0 and the reward is the fixed one (Phi = k * progress, death
 penalty, success bonus). Every episode starts with `resetat` at one of the points (with the usual
 start jitter), so no recording is needed. The route bends where your points bend: put a point
@@ -472,7 +476,7 @@ stage to track. The run is 200 episodes unless you say otherwise.
 goal 5 points ahead, and each stage moves the goal 5 points further until it is the final point.
 It advances when at least 70% of the last 20 newest-stage episodes succeeded
 (`--stage-size 5`, `--advance-threshold 0.7`, `--advance-window 20`), and `--mix 0.2` starts 20%
-of episodes from earlier stages to limit forgetting. It goes to `runs\forward\`, prints
+of episodes from earlier stages to limit forgetting. It goes to `runs\path_forward\`, prints
 `start N, goal M` on each episode line, and every `--print-every` episodes a stage line such as
 `stage 3/10 (forward): ...`. The stage is saved in `latest.pt`, so `--resume` continues at the same
 stage (it refuses a different points file, mode or `--stage-size`). The reverse curriculum
@@ -541,6 +545,12 @@ loads a specific file. It restores the networks, optimizer, step count (so epsil
 episode counter, replay buffer and random state, and prints
 `Resumed from ... at step ... (episode ..., epsilon ..., buffer ...)`. `--steps N` trains N
 more steps, and the CSV logs keep appending.
+
+**Starting fresh never mixes with an old run.** Without `--resume`, training builds a new network
+and, if the run folder already holds an earlier run (`episodes.csv`, `latest.pt` and so on), first
+moves that folder to `<run folder>_old_<date-time>` (for example `runs\path_old_20261123-101500`)
+and says so. The new run's `episodes.csv` and `plot_learning` start from episode 0. To keep going
+with the old policy, use `--resume` instead.
 
 ### Try it without the game (any OS)
 

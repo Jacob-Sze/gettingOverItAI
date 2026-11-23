@@ -8,7 +8,7 @@ Mock (any OS, no game):
     python -m agent.train --env mock --section ledge1 --episodes 200
     python -m agent.train --env mock --points mock
 
-Run folders default to runs/<section>, runs/from_start or runs/forward.
+Run folders default to runs/<section> (--section) or runs/<points file name> (path.txt -> runs/path).
 Pause: F8, Escape, or another window (the game freezes and no mouse input is sent).
 Stop: Ctrl+C once saves latest.pt and the replay buffer. Resume: --resume [path].
 Evaluate: --eval N [--policy random].
@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import time
+from typing import Optional
 
 import numpy as np
 
@@ -178,6 +179,21 @@ def past_outcomes(run_dir: str) -> dict:
     return first
 
 
+RUN_FILES = ("episodes.csv", "transitions.csv", "latest.pt", "latest_buffer.npz", "best.pt", "config.json")
+
+
+def archive_old_run(run_dir: str) -> Optional[str]:
+    """A fresh start (no --resume) never mixes with an earlier run: if the folder already holds one,
+    rename it to <run_dir>_old_<timestamp> and return that name."""
+    if not any(os.path.exists(os.path.join(run_dir, f)) for f in RUN_FILES):
+        return None
+    new = f"{run_dir.rstrip('/' + os.sep)}_old_{time.strftime('%Y%m%d-%H%M%S')}"
+    while os.path.exists(new):
+        new += "_"
+    os.rename(run_dir, new)
+    return new
+
+
 def outcome_summary(counts: dict, first: dict, episodes: int) -> str:
     """The end-of-run totals: how many of each outcome this run, and when each first happened."""
     lines = [f"Run finished: {episodes} episode{'s' if episodes != 1 else ''} this run"]
@@ -319,7 +335,7 @@ def main(argv=None) -> None:
                     help="curriculum: success = the pot gets within this distance of the goal point (default 2.0)")
     ap.add_argument("--goal-max-speed", type=float, default=None,
                     help="curriculum: also require the pot slower than this in the goal (default: no speed check)")
-    ap.add_argument("--run-dir", default=None, help="default: runs/<section>, runs/from_start, runs/forward or runs/default")
+    ap.add_argument("--run-dir", default=None, help="default: runs/<section>, or runs/<points file name> (path.txt -> runs/path; runs/path_forward with --curriculum forward)")
     ap.add_argument("--steps", type=int, default=None,
                     help="optional cap: also stop after this many env steps (macro-actions) in this run (a resumed "
                          "run adds these); with no --steps the run is limited by --episodes only")
@@ -372,8 +388,20 @@ def main(argv=None) -> None:
     if args.points and args.section:
         raise SystemExit("Use either --points (one model for the whole route) or --section, not both.")
     if args.run_dir is None:
-        args.run_dir = os.path.join("runs", args.section or (
-            ("from_start" if args.curriculum == "none" else "forward") if args.points else "default"))
+        if args.section:
+            name = args.section
+        elif args.points:  # named after the points file: path.txt -> runs/path
+            name = os.path.splitext(os.path.basename(args.points))[0]
+            name += "" if args.curriculum == "none" else "_forward"
+        else:
+            name = "default"
+        args.run_dir = os.path.join("runs", name)
+
+    if not args.resume and not args.eval:
+        old = archive_old_run(args.run_dir)
+        if old:
+            print(f"{args.run_dir} already held an earlier run. Starting fresh with a new network; the old run "
+                  f"was moved to {old}. (Use --resume to continue it instead.)", flush=True)
 
     cur = build_curriculum(args)
     env = make_env(args, cur.full_section() if cur else "from-args")

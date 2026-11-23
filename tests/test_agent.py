@@ -945,7 +945,7 @@ def test_train_defaults_to_path_txt_for_the_game(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(T, "make_env", fake_make_env)
     with pytest.raises(Stop):
         T.main(["--env", "game"])
-    assert seen["points"] == "path.txt" and seen["run_dir"].endswith("from_start") and seen["section"].goal.center == (2.0, 2.5)
+    assert seen["points"] == "path.txt" and seen["run_dir"].endswith("path") and seen["section"].goal.center == (2.0, 2.5)
     assert "Read 3 points: (0.00, 0.00), (1.00, 1.00), (2.00, 2.50) from path.txt" in capsys.readouterr().out
     # --section keeps the old one-section behaviour even when path.txt exists
     with pytest.raises(Stop):
@@ -1157,12 +1157,12 @@ def test_default_run_starts_at_point_zero_in_its_own_run_dir(tmp_path, monkeypat
     main(["--env", "mock", "--points", "mock", "--steps", "800", "--no-transitions", "--print-every", "1000"])
     main(["--env", "mock", "--from-start", "--steps", "100", "--no-transitions", "--print-every", "1000",
           "--run-dir", str(tmp_path / "old_flag")])  # the old flag still works and means the same
-    run = tmp_path / "runs" / "from_start"
+    run = tmp_path / "runs" / "mock"  # named after the points file
     rows = list(csv.DictReader(open(run / "episodes.csv")))
     assert rows and {r["start_index"] for r in rows} == {"0"} and {r["goal_index"] for r in rows} == {"12"}
     assert {r["stage"] for r in rows} == {"1"} and {r["n_stages"] for r in rows} == {"1"}
     assert {r["advanced"] for r in rows} == {"0"} and float(rows[0]["route_length"]) > 20.0  # the whole route
-    assert not (tmp_path / "runs" / "forward").exists()  # no collision with a forward-curriculum run
+    assert not (tmp_path / "runs" / "mock_forward").exists()  # no collision with a forward-curriculum run
     ex = torch.load(run / "latest.pt", weights_only=False)["extra"]["curriculum"]
     assert ex["mode"] == "none" and ex["stage"] == 0
     # a forward-curriculum run can't be resumed from it by mistake
@@ -1264,9 +1264,40 @@ def test_plot_learning_reads_partial_csv(tmp_path):
     pytest.importorskip("matplotlib")
     plot_main([str(tmp_path), "--window", "2"])
     assert (tmp_path / "learning_curves.png").stat().st_size > 1000
+    assert (tmp_path / "loss_curve.png").stat().st_size > 1000  # episodes 1 and 2 have a loss, episode 0 doesn't
     # a single episode also works
     one = tmp_path / "one"
     one.mkdir()
     (one / "episodes.csv").write_text("episode,env_steps,length,return,success,died,stalled,best_progress\n0,10,10,1.0,0,0,0,2.0\n")
     plot_main([str(one)])
-    assert (one / "learning_curves.png").exists()
+    assert (one / "learning_curves.png").exists() and not (one / "loss_curve.png").exists()  # no loss yet: no file
+
+
+def test_fresh_start_archives_an_old_run_instead_of_mixing(tmp_path, capsys):
+    import csv
+    from agent.train import main
+
+    run = tmp_path / "run"
+    args = ["--env", "mock", "--points", "mock", "--run-dir", str(run), "--no-transitions", "--print-every", "1000"]
+    main(args + ["--episodes", "4"])
+    assert len(list(csv.DictReader(open(run / "episodes.csv")))) == 4
+    capsys.readouterr()
+    main(args + ["--episodes", "3"])  # no --resume: a fresh start
+    out = capsys.readouterr().out
+    old = [p for p in tmp_path.iterdir() if p.name.startswith("run_old_")]
+    assert len(old) == 1 and "Starting fresh" in out and "run_old_" in out
+    assert len(list(csv.DictReader(open(old[0] / "episodes.csv")))) == 4  # the old run is intact
+    rows = list(csv.DictReader(open(run / "episodes.csv")))
+    assert [int(r["episode"]) for r in rows] == [0, 1, 2]  # new run only, new network
+    main(args + ["--episodes", "2", "--resume"])  # resume keeps the folder and adds to it
+    assert len(list(csv.DictReader(open(run / "episodes.csv")))) == 5
+    assert len([p for p in tmp_path.iterdir() if p.name.startswith("run_old_")]) == 1
+
+
+def test_plot_learning_says_which_file_it_read(tmp_path, capsys):
+    from agent.plot_learning import main as plot_main
+
+    (tmp_path / "episodes.csv").write_text("episode,env_steps,length,return,success,died,stalled,best_progress\n0,10,10,1.0,0,0,0,2.0\n")
+    pytest.importorskip("matplotlib")
+    plot_main([str(tmp_path), "--out", str(tmp_path / "x.png")])
+    assert f"episodes from {tmp_path / 'episodes.csv'}" in capsys.readouterr().out

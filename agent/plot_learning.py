@@ -1,7 +1,7 @@
 """Learning curves from a run's episodes.csv. Works on a run that is still going or was interrupted.
 
-    python -m agent.plot_learning runs/curriculum            # writes runs/curriculum/learning_curves.png
-    python -m agent.plot_learning runs/curriculum --window 30 --show
+    python -m agent.plot_learning runs/path            # writes learning_curves.png and loss_curve.png
+    python -m agent.plot_learning runs/path --window 30 --show
 
 The CSV is flushed after every episode, so you can run this while training. A half-written last
 row is ignored. Needs matplotlib (pip install matplotlib) for the picture; the text summary
@@ -16,7 +16,7 @@ import os
 from typing import Dict, List, Optional
 
 NUMERIC = ("episode", "env_steps", "length", "return", "success", "died", "stalled", "best_progress",
-           "route_length", "epsilon", "stage", "start_index", "advanced")
+           "route_length", "epsilon", "mean_loss", "stage", "start_index", "advanced")
 
 
 def read_episodes(path: str) -> List[Dict[str, Optional[float]]]:
@@ -77,6 +77,40 @@ def summarize(rows) -> str:
             f"Best progress so far {max(r['best_progress'] for r in rows):.2f}.")
 
 
+def draw_loss(ax, rows, window: int) -> bool:
+    """Mean loss per episode with a rolling average. Episodes before learning starts have no loss
+    and are left out. Returns False (and writes a note on the axes) if there is none yet."""
+    pts = [(int(r["episode"]), r["mean_loss"]) for r in rows if r.get("mean_loss") is not None]
+    ax.set_ylabel("loss (mean per episode)")
+    if not pts:
+        ax.text(0.5, 0.5, "no loss yet (learning hasn't started)", ha="center", va="center", transform=ax.transAxes)
+        return False
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    ax.plot(xs, ys, ".", alpha=0.35, markersize=4, label="episode")
+    ax.plot(xs, rolling(ys, window), color="C1", label=f"rolling average ({window})")
+    ax.legend(loc="upper right")
+    return True
+
+
+def plot_loss(rows, out_path: str, window: int = 20) -> Optional[str]:
+    """loss_curve.png: the loss alone. None if no episode has a loss yet."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    if not any(r.get("mean_loss") is not None for r in rows):
+        return None
+    fig, ax = plt.subplots(figsize=(9, 4))
+    draw_loss(ax, rows, window)
+    ax.set_xlabel("episode")
+    ax.set_title("Training loss per episode")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+    return out_path
+
+
 def plot(rows, out_path: str, window: int = 20, show: bool = False) -> str:
     import matplotlib
 
@@ -85,8 +119,8 @@ def plot(rows, out_path: str, window: int = 20, show: bool = False) -> str:
     import matplotlib.pyplot as plt
 
     ep = [int(r["episode"]) for r in rows]
-    has_stage = any(r.get("stage") is not None for r in rows)
-    fig, axes = plt.subplots(3, 1, figsize=(9, 10), sharex=True)
+    has_stage = any(r.get("advanced") for r in rows)
+    fig, axes = plt.subplots(4, 1, figsize=(9, 13), sharex=True)
 
     ax = axes[0]
     ax.plot(ep, rolling([1.0 if r.get("success") else 0.0 for r in rows], window), label="success")
@@ -110,7 +144,9 @@ def plot(rows, out_path: str, window: int = 20, show: bool = False) -> str:
     ax.plot(ep, [r["return"] for r in rows], ".", alpha=0.35, markersize=4)
     ax.plot(ep, rolling([r["return"] for r in rows], window), color="C1")
     ax.set_ylabel("return")
-    ax.set_xlabel("episode")
+
+    draw_loss(axes[3], rows, window)
+    axes[3].set_xlabel("episode")
 
     if has_stage:
         for r in rows:
@@ -138,12 +174,16 @@ def main(argv=None) -> None:
     if not os.path.exists(csv_path):
         raise SystemExit(f"No {csv_path}. Run training first, or pass the run folder.")
     rows = read_episodes(csv_path)
+    print(f"Read {len(rows)} episodes from {os.path.abspath(csv_path)}")
     print(summarize(rows))
     if not rows:
         return
     out = args.out or os.path.join(os.path.dirname(csv_path), "learning_curves.png")
     try:
         print("Wrote", plot(rows, out, max(1, args.window), args.show))
+        loss_out = os.path.join(os.path.dirname(os.path.abspath(out)), "loss_curve.png")
+        wrote = plot_loss(rows, loss_out, max(1, args.window))
+        print("Wrote", wrote) if wrote else print("No loss recorded yet, so no loss_curve.png.")
     except ImportError:
         raise SystemExit("matplotlib is needed for the picture: pip install matplotlib") from None
 
