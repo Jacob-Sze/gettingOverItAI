@@ -7,7 +7,7 @@
 Same return shape as gymnasium, without depending on it.
 terminated: reached the goal (and slower than the goal's max_speed, if it has one), or died.
             The learner does not bootstrap past it.
-truncated:  hit max_steps, or no new best progress for stall_steps steps. The learner bootstraps.
+truncated:  hit max_steps (or, if enabled, no new best progress for stall_steps steps). The learner bootstraps.
 Falling, moving left or leaving the route never ends an episode.
 """
 

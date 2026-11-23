@@ -1,0 +1,152 @@
+"""Learning curves from a run's episodes.csv. Works on a run that is still going or was interrupted.
+
+    python -m agent.plot_learning runs/curriculum            # writes runs/curriculum/learning_curves.png
+    python -m agent.plot_learning runs/curriculum --window 30 --show
+
+The CSV is flushed after every episode, so you can run this while training. A half-written last
+row is ignored. Needs matplotlib (pip install matplotlib) for the picture; the text summary
+does not.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+from typing import Dict, List, Optional
+
+NUMERIC = ("episode", "env_steps", "length", "return", "success", "died", "stalled", "best_progress",
+           "route_length", "epsilon", "stage", "start_index", "advanced")
+
+
+def read_episodes(path: str) -> List[Dict[str, Optional[float]]]:
+    """Rows as dicts of floats (None for empty cells). Rows that are cut off or unreadable are skipped."""
+    rows: List[Dict[str, Optional[float]]] = []
+    with open(path, newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader, None)
+        if not header:
+            return rows
+        for raw in reader:
+            if len(raw) != len(header):
+                continue  # the last row may be half written
+            row: Dict[str, Optional[float]] = {}
+            try:
+                for k, v in zip(header, raw):
+                    if k in NUMERIC:
+                        row[k] = float(v) if v != "" else None
+            except ValueError:
+                continue
+            rows.append(row)
+    return rows
+
+
+def outcome_of(row) -> str:
+    if row.get("success"):
+        return "success"
+    if row.get("died"):
+        return "died"
+    if row.get("stalled"):
+        return "stalled"
+    return "step cap"
+
+
+def rolling(values: List[float], window: int) -> List[float]:
+    out, total = [], 0.0
+    for i, v in enumerate(values):
+        total += v
+        if i >= window:
+            total -= values[i - window]
+        out.append(total / min(i + 1, window))
+    return out
+
+
+def summarize(rows) -> str:
+    if not rows:
+        return "No finished episodes yet."
+    counts: Dict[str, int] = {}
+    first: Dict[str, int] = {}
+    for r in rows:
+        o = outcome_of(r)
+        counts[o] = counts.get(o, 0) + 1
+        first.setdefault(o, int(r["episode"]))
+    parts = [f"{counts[o]} {o}" for o in ("success", "died", "stalled", "step cap") if o in counts]
+    firsts = ", ".join(f"first {o} at episode {first[o]}" for o in ("success", "died", "stalled", "step cap") if o in first)
+    last = rows[-1]
+    return (f"{len(rows)} episodes ({int(last['env_steps'])} env steps): {', '.join(parts)}. {firsts}. "
+            f"Best progress so far {max(r['best_progress'] for r in rows):.2f}.")
+
+
+def plot(rows, out_path: str, window: int = 20, show: bool = False) -> str:
+    import matplotlib
+
+    if not show:
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ep = [int(r["episode"]) for r in rows]
+    has_stage = any(r.get("stage") is not None for r in rows)
+    fig, axes = plt.subplots(3, 1, figsize=(9, 10), sharex=True)
+
+    ax = axes[0]
+    ax.plot(ep, rolling([1.0 if r.get("success") else 0.0 for r in rows], window), label="success")
+    ax.plot(ep, rolling([1.0 if r.get("died") else 0.0 for r in rows], window), label="died")
+    ax.plot(ep, rolling([1.0 if outcome_of(r) == "step cap" else 0.0 for r in rows], window), label="step cap")
+    ax.set_ylabel(f"share of last {window} episodes")
+    ax.set_ylim(-0.02, 1.02)
+    ax.legend(loc="center right")
+    ax.set_title(summarize(rows), fontsize=8, wrap=True)
+
+    ax = axes[1]
+    ax.plot(ep, [r["best_progress"] for r in rows], ".", alpha=0.35, markersize=4)
+    ax.plot(ep, rolling([r["best_progress"] for r in rows], window), color="C1")
+    route = [r["route_length"] for r in rows if r.get("route_length")]
+    if route:
+        ax.axhline(route[-1], color="gray", linestyle=":", label="route length")
+        ax.legend(loc="lower right")
+    ax.set_ylabel("best progress")
+
+    ax = axes[2]
+    ax.plot(ep, [r["return"] for r in rows], ".", alpha=0.35, markersize=4)
+    ax.plot(ep, rolling([r["return"] for r in rows], window), color="C1")
+    ax.set_ylabel("return")
+    ax.set_xlabel("episode")
+
+    if has_stage:
+        for r in rows:
+            if r.get("advanced"):
+                for a in axes:
+                    a.axvline(r["episode"], color="green", alpha=0.25)
+        axes[0].text(0.01, 0.97, "green lines: curriculum stage advanced", transform=axes[0].transAxes,
+                     fontsize=7, va="top")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    if show:
+        plt.show()
+    plt.close(fig)
+    return out_path
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("run_dir", help="run folder (with episodes.csv) or the episodes.csv itself")
+    ap.add_argument("--window", type=int, default=20, help="rolling window in episodes (default 20)")
+    ap.add_argument("--out", help="picture to write (default <run-dir>/learning_curves.png)")
+    ap.add_argument("--show", action="store_true", help="also open a window")
+    args = ap.parse_args(argv)
+    csv_path = args.run_dir if args.run_dir.endswith(".csv") else os.path.join(args.run_dir, "episodes.csv")
+    if not os.path.exists(csv_path):
+        raise SystemExit(f"No {csv_path}. Run training first, or pass the run folder.")
+    rows = read_episodes(csv_path)
+    print(summarize(rows))
+    if not rows:
+        return
+    out = args.out or os.path.join(os.path.dirname(csv_path), "learning_curves.png")
+    try:
+        print("Wrote", plot(rows, out, max(1, args.window), args.show))
+    except ImportError:
+        raise SystemExit("matplotlib is needed for the picture: pip install matplotlib") from None
+
+
+if __name__ == "__main__":
+    main()

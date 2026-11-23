@@ -1,29 +1,19 @@
-"""Curriculum over an ordered list of checkpoint points (one model for the whole route).
+"""One model for the whole route, from an ordered list of points.
 
 path.txt (default; one point per line, read leniently), or points.json:
-    {"points": [[x, y], ...], "goal_radius": 1.0, "goal_max_speed": null}
+    {"points": [[x, y], ...], "goal_radius": 2.0, "goal_max_speed": null}
 (goal_max_speed is optional: by default the pot only has to reach the goal circle, at any speed.)
-The points are in route order, start first, final goal last; each is a rest pose, used as a start. They are the
-route's waypoints for the progress reward AND the places an episode can start from.
+The points are in route order, start first and final goal last. They are the route's waypoints for
+the progress reward, measured as arc length from point 0 so the potential Phi = k * progress
+depends only on the state.
 
-Each episode is a (start point i, goal point j) pair. Progress is measured along the WHOLE route
-(arc length from point 0), so the potential Phi = k * progress is a function of the state alone
-and means the same thing whichever point the episode started at.
+Default (mode "none"): every episode starts at point 0 and aims for the final point.
 
-Curriculum (CS 530: shaping the start-state distribution so a sparse reward gets found):
-  reverse (default)  goal = the final point. Stage 0 starts from the last `stage_size` points
-                     (a few moves from the goal, so success is common); each time the success rate
-                     passes the threshold the start pool grows backward toward point 0.
-                     This is a reverse curriculum (Florensa et al. 2017).
-  forward            Stage 0 is the first `stage_size` points with the goal `stage_size` points ahead;
-                     each stage moves the goal further along the route, until it is the final point.
-  none               every episode starts at point 0 and ends at the final point (no curriculum).
-`goal_span` > 0 overrides the goal: reach the point `goal_span` ahead of the start.
-
-Stage logic: with probability `mix` an episode is drawn from the older part of the pool (earlier
-stages, to limit forgetting), otherwise from the frontier chunk (the newest stage's points).
-Only frontier episodes count for advancing: when the last `window` of them succeeded at least
-`threshold` of the time, the stage advances.
+Optional forward curriculum (mode "forward"): stage 0 starts at the first `stage_size` points and
+aims `stage_size` points ahead; each stage moves the goal further along the route until it is the
+final point. With probability `mix` an episode starts from an earlier stage's points (to limit
+forgetting); only episodes from the newest stage count toward advancing, and the stage advances
+when the last `window` of them succeeded at least `threshold` of the time.
 """
 
 from __future__ import annotations
@@ -41,7 +31,7 @@ import numpy as np
 from .sections import Goal, Section
 
 Point = Tuple[float, float]
-MODES = ("reverse", "forward", "none")
+MODES = ("none", "forward")
 
 
 _NUM = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
@@ -130,13 +120,12 @@ def describe_points(pts: List[Point], k: int = 3) -> str:
 
 @dataclass
 class CurriculumConfig:
-    mode: str = "reverse"
+    mode: str = "none"
     stage_size: int = 5  # points added per stage
     threshold: float = 0.7  # frontier success rate needed to advance
     window: int = 20  # ... measured over this many frontier episodes
     mix: float = 0.2  # share of episodes drawn from the older part of the pool
-    goal_span: int = 0  # 0 = default goal for the mode; N = the point N ahead of the start
-    goal_radius: float = 1.0
+    goal_radius: float = 2.0
     goal_max_speed: Optional[float] = None  # None = reaching the circle is enough, at any speed
 
 
@@ -168,22 +157,13 @@ class Curriculum:
 
     # --- pools ---
     def pool(self, stage: Optional[int] = None) -> Tuple[List[int], List[int], int]:
-        """(all start indices unlocked, frontier chunk of them, default goal index) for a stage."""
+        """(all start indices unlocked, frontier chunk of them, goal index) for a stage."""
         s = self.stage if stage is None else stage
         size, last = self.cfg.stage_size, self.last
         if self.cfg.mode == "none":
             return [0], [0], last
-        if self.cfg.mode == "reverse":
-            lo = max(0, last - size * (s + 1))
-            hi = last - size * s  # exclusive end of the frontier chunk
-            return list(range(lo, last)), list(range(lo, hi)), last
         g = min(last, size * (s + 1))  # forward: the goal moves out
         return list(range(0, g)), list(range(max(0, g - size), g)), g
-
-    def goal_for(self, start: int, stage_goal: int) -> int:
-        if self.cfg.goal_span > 0:
-            return min(self.last, start + self.cfg.goal_span)
-        return stage_goal
 
     # --- sampling and sections ---
     def sample(self) -> Tuple[Section, dict]:
@@ -191,7 +171,7 @@ class Curriculum:
         older = [i for i in pool if i not in set(frontier)]
         from_frontier = not (older and self.rng.random() < self.cfg.mix)
         start = int(self.rng.choice(frontier if from_frontier else older))
-        goal = self.goal_for(start, stage_goal)
+        goal = stage_goal
         meta = {"stage": self.stage, "n_stages": self.n_stages, "start_index": start, "goal_index": goal,
                 "from_frontier": int(from_frontier)}
         return self.section(start, goal), meta

@@ -75,7 +75,7 @@ class EnvConfig:
 
     # --- episodes ---
     max_steps: int = 1000  # ~3 min of game time
-    stall_steps: Optional[int] = 300  # truncate after this many steps with no new best progress (None = off)
+    stall_steps: Optional[int] = None  # opt in: truncate after this many steps with no new best progress
     stall_min_gain: float = 0.1  # progress gain (world units) that counts as "new best" for the stall check
     reset_slot: str = "default"  # slot used when there is no section
     settle_time_s: float = 0.3  # wait at least this long after a reset teleport

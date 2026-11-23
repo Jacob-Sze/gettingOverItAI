@@ -233,7 +233,7 @@ def make_mock_env(cfg: Optional[EnvConfig] = None, seed: int = 0, section=None):
     """section: a Section, a mock section name like "ledge1", or None for the height-only task."""
     from .env import GOIEnv
 
-    cfg = cfg or EnvConfig(max_steps=200, stall_steps=60, pos_center=(9.0, 4.0), pos_scale=(10.0, 5.0))
+    cfg = cfg or EnvConfig(max_steps=200, pos_center=(9.0, 4.0), pos_scale=(10.0, 5.0))
     if isinstance(section, str):
         section = {s.name: s for s in mock_sections()}[section]
     return GOIEnv(MockBackend(cfg, seed=seed), cfg, section=section, seed=seed)

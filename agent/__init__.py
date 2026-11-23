@@ -1,4 +1,4 @@
-"""DQN agent for Getting Over It.
+"""DQN agent for Getting Over It (CS 530 final project).
 
 Layout:
     protocol.py  parse the mod's state line, write commands back (pure, testable)

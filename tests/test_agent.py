@@ -308,10 +308,10 @@ def test_sections_json_has_no_speed_check_and_cli_flags(tmp_path):
 
     pts = tmp_path / "path.txt"
     pts.write_text("0, 0\n1, 0\n2, 1\n")
-    base = dict(points=str(pts), env="game", curriculum="reverse", stage_size=1, advance_threshold=0.7,
-                advance_window=5, mix=0.2, goal_span=0, seed=0, goal_radius=None, goal_max_speed=None)
+    base = dict(points=str(pts), env="game", curriculum="none", stage_size=1, advance_threshold=0.7,
+                advance_window=5, mix=0.2, seed=0, goal_radius=None, goal_max_speed=None)
     cur = build_curriculum(argparse.Namespace(**base))
-    assert cur.full_section().goal.max_speed is None and cur.full_section().goal.radius == 1.0
+    assert cur.full_section().goal.max_speed is None and cur.full_section().goal.radius == 2.0
     cur = build_curriculum(argparse.Namespace(**{**base, "goal_max_speed": 0.4, "goal_radius": 0.6}))
     g = cur.full_section().goal
     assert g.max_speed == 0.4 and g.radius == 0.6
@@ -809,33 +809,41 @@ def _line_points(n=11):
     return [(float(i), 0.5 * i) for i in range(n)]
 
 
-def test_curriculum_reverse_pools_grow_backward():
-    from agent.curriculum import Curriculum, CurriculumConfig
+def test_default_is_every_episode_from_point_zero_to_the_final_point():
+    from agent.curriculum import Curriculum, CurriculumConfig, MODES
 
-    cur = Curriculum(_line_points(11), CurriculumConfig(stage_size=3, window=4, threshold=0.75))
-    assert cur.n_stages == 4  # 10 start points / 3 per stage
-    pool0, front0, goal = cur.pool(0)
-    assert pool0 == [7, 8, 9] and front0 == [7, 8, 9] and goal == 10
-    pool1, front1, _ = cur.pool(1)
-    assert pool1 == [4, 5, 6, 7, 8, 9] and front1 == [4, 5, 6]
-    pool3, front3, _ = cur.pool(3)
-    assert pool3 == list(range(10)) and front3 == [0]  # the last stage reaches point 0
-    # samples come only from the unlocked pool; the goal is the final point; progress is whole-route
-    cur.stage = 1
-    seen_frontier, seen_older = set(), set()
-    for _ in range(300):
+    assert "reverse" not in MODES and CurriculumConfig().mode == "none"
+    cur = Curriculum(_line_points(11))
+    assert cur.n_stages == 1 and cur.pool() == ([0], [0], 10)
+    for _ in range(20):
         sec, meta = cur.sample()
-        assert meta["start_index"] in pool1 and meta["goal_index"] == 10 and sec.goal.center == (10.0, 5.0)
-        assert sec.progress_offset == pytest.approx(cur.cum[meta["start_index"]])
-        (seen_frontier if meta["from_frontier"] else seen_older).add(meta["start_index"])
-    assert seen_frontier == {4, 5, 6} and seen_older == {7, 8, 9}
+        assert meta["start_index"] == 0 and meta["goal_index"] == 10 and sec.goal.center == (10.0, 5.0)
+        assert sec.progress_offset == 0.0 and sec.start_pos == (0.0, 0.0)
+    assert not cur.record(True) or cur.stage == 0  # nothing to advance to
+    with pytest.raises(ValueError):
+        Curriculum(_line_points(11), CurriculumConfig(mode="reverse"))
+    with pytest.raises(ValueError):
+        cur.section(5, 5)
 
 
-def test_curriculum_mix_share_and_advance_rule():
+def test_forward_curriculum_pools_mix_and_advance_rule():
     from agent.curriculum import Curriculum, CurriculumConfig
 
-    cur = Curriculum(_line_points(11), CurriculumConfig(stage_size=3, window=5, threshold=0.8, mix=0.2), seed=1)
+    cfg = CurriculumConfig(mode="forward", stage_size=3, window=5, threshold=0.8, mix=0.2)
+    cur = Curriculum(_line_points(11), cfg, seed=1)
+    assert cur.n_stages == 4  # 10 start points / 3 per stage
+    assert cur.pool(0) == ([0, 1, 2], [0, 1, 2], 3)  # first stage: only the first stretch, goal 3 points out
+    assert cur.pool(1) == ([0, 1, 2, 3, 4, 5], [3, 4, 5], 6)
+    assert cur.pool(3)[2] == 10  # the goal reaches the final point
+    sec, meta = cur.sample()
+    assert meta["goal_index"] == 3 and sec.goal.center == (3.0, 1.5)
     cur.stage = 1
+    seen = {0: set(), 1: set()}
+    for _ in range(2000):
+        sec, meta = cur.sample()
+        assert meta["goal_index"] == 6 and sec.progress_offset == pytest.approx(cur.cum[meta["start_index"]])
+        seen[meta["from_frontier"]].add(meta["start_index"])
+    assert seen[1] == {3, 4, 5} and seen[0] == {0, 1, 2}
     share = np.mean([cur.sample()[1]["from_frontier"] == 0 for _ in range(2000)])
     assert 0.15 < share < 0.25  # about 20% from earlier stages
     cur.stage = 0
@@ -845,39 +853,19 @@ def test_curriculum_mix_share_and_advance_rule():
         assert not cur.record(True)
     assert cur.stage == 0 and cur.rate() == 1.0
     assert cur.record(True) and cur.stage == 1 and cur.rate() is None  # 5/5 >= 0.8: advance, window resets
-    # below the threshold it stays
-    for ok in (True, True, False, False, True):  # 3/5 = 0.6
+    for ok in (True, True, False, False, True):  # 3/5 = 0.6: below the threshold, so it stays
         assert not cur.record(ok)
     assert cur.stage == 1 and cur.rate() == pytest.approx(0.6) and cur.last_rate == pytest.approx(0.6)
-    # exactly at the threshold advances; the last stage never advances further
-    cur.stage = 3
+    cur.stage = 3  # the last stage never advances further
     for _ in range(10):
         cur.record(True)
     assert cur.stage == 3 and cur.done
 
 
-def test_curriculum_forward_none_and_goal_span():
-    from agent.curriculum import Curriculum, CurriculumConfig
-
-    fwd = Curriculum(_line_points(11), CurriculumConfig(mode="forward", stage_size=3))
-    assert fwd.pool(0) == ([0, 1, 2], [0, 1, 2], 3)  # first stage: only the first stretch, goal 3 points out
-    assert fwd.pool(1) == ([0, 1, 2, 3, 4, 5], [3, 4, 5], 6)
-    assert fwd.pool(3)[2] == 10  # the goal reaches the final point
-    sec, meta = fwd.sample()
-    assert meta["goal_index"] == 3 and sec.goal.center == (3.0, 1.5)
-    none = Curriculum(_line_points(11), CurriculumConfig(mode="none"))
-    assert none.n_stages == 1 and {none.sample()[1]["start_index"] for _ in range(20)} == {0}
-    span = Curriculum(_line_points(11), CurriculumConfig(stage_size=3, goal_span=1))
-    _, meta = span.sample()
-    assert meta["goal_index"] == meta["start_index"] + 1
-    with pytest.raises(ValueError):
-        span.section(5, 5)
-
-
 def test_curriculum_state_roundtrip_and_mismatch():
     from agent.curriculum import Curriculum, CurriculumConfig
 
-    cfg = CurriculumConfig(stage_size=3, window=3, threshold=0.6)
+    cfg = CurriculumConfig(mode="forward", stage_size=3, window=3, threshold=0.6)
     a = Curriculum(_line_points(11), cfg, seed=3)
     for _ in range(3):
         a.record(True)
@@ -957,7 +945,7 @@ def test_train_defaults_to_path_txt_for_the_game(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(T, "make_env", fake_make_env)
     with pytest.raises(Stop):
         T.main(["--env", "game"])
-    assert seen["points"] == "path.txt" and seen["run_dir"].endswith("curriculum") and seen["section"].goal.center == (2.0, 2.5)
+    assert seen["points"] == "path.txt" and seen["run_dir"].endswith("from_start") and seen["section"].goal.center == (2.0, 2.5)
     assert "Read 3 points: (0.00, 0.00), (1.00, 1.00), (2.00, 2.50) from path.txt" in capsys.readouterr().out
     # --section keeps the old one-section behaviour even when path.txt exists
     with pytest.raises(Stop):
@@ -1003,8 +991,8 @@ def test_train_with_curriculum_logs_stage_and_resumes(tmp_path):
     import csv
 
     run = str(tmp_path / "run")
-    args = ["--env", "mock", "--points", "mock", "--stage-size", "3", "--advance-window", "3", "--advance-threshold", "0.1",
-            "--steps", "1500", "--run-dir", run, "--no-transitions", "--print-every", "1000"]
+    args = ["--env", "mock", "--points", "mock", "--curriculum", "forward", "--stage-size", "3", "--advance-window", "3",
+            "--advance-threshold", "0.1", "--steps", "1500", "--run-dir", run, "--no-transitions", "--print-every", "1000"]
     main(args)
     rows = list(csv.DictReader(open(os.path.join(run, "episodes.csv"))))
     assert rows and {"stage", "start_index", "goal_index", "stage_success_rate", "from_frontier"} <= set(rows[0])
@@ -1159,23 +1147,126 @@ def test_repo_sections_file_loads():
     assert secs[1].start_pos == pytest.approx((-0.7, 5.9))
 
 
-def test_from_start_is_plain_dqn_from_point_zero(tmp_path, monkeypatch):
-    """--from-start: every episode starts at point 0 and aims for the final point, in its own run dir."""
+def test_default_run_starts_at_point_zero_in_its_own_run_dir(tmp_path, monkeypatch):
+    """With a points file the default is: every episode starts at point 0 and aims for the final point."""
     import csv
     import torch
     from agent.train import main
 
     monkeypatch.chdir(tmp_path)
-    main(["--env", "mock", "--from-start", "--steps", "800", "--no-transitions", "--print-every", "1000"])
+    main(["--env", "mock", "--points", "mock", "--steps", "800", "--no-transitions", "--print-every", "1000"])
+    main(["--env", "mock", "--from-start", "--steps", "100", "--no-transitions", "--print-every", "1000",
+          "--run-dir", str(tmp_path / "old_flag")])  # the old flag still works and means the same
     run = tmp_path / "runs" / "from_start"
     rows = list(csv.DictReader(open(run / "episodes.csv")))
     assert rows and {r["start_index"] for r in rows} == {"0"} and {r["goal_index"] for r in rows} == {"12"}
     assert {r["stage"] for r in rows} == {"1"} and {r["n_stages"] for r in rows} == {"1"}
     assert {r["advanced"] for r in rows} == {"0"} and float(rows[0]["route_length"]) > 20.0  # the whole route
-    assert not (tmp_path / "runs" / "curriculum").exists()  # no collision with a curriculum run
+    assert not (tmp_path / "runs" / "forward").exists()  # no collision with a forward-curriculum run
     ex = torch.load(run / "latest.pt", weights_only=False)["extra"]["curriculum"]
     assert ex["mode"] == "none" and ex["stage"] == 0
-    # a curriculum run can't be resumed from it by mistake
+    # a forward-curriculum run can't be resumed from it by mistake
     with pytest.raises(ValueError):
-        main(["--env", "mock", "--points", "mock", "--curriculum", "reverse", "--run-dir", str(run), "--resume", "--steps", "10",
+        main(["--env", "mock", "--points", "mock", "--curriculum", "forward", "--run-dir", str(run), "--resume", "--steps", "10",
               "--no-transitions"])
+
+
+def test_stall_is_off_by_default_so_only_the_step_cap_ends_an_idle_episode():
+    from agent.train import _apply_overrides
+    import argparse
+
+    assert EnvConfig().stall_steps is None
+    sec = Section(name="t", start_pos=(0.0, 0.0), goal=Goal(center=(20.0, 0.0)))
+    cfg = EnvConfig(max_steps=30, start_jitter=0.0, hold_time_s=0.02)  # stall_steps left at its default
+    env = GOIEnv(ScriptedBackend([(0.0, 0.0, 1)]), cfg, section=sec)
+    env.reset()
+    for k in range(100):
+        _, _, term, trunc, info = env.step(0)
+        if term or trunc:
+            break
+    assert k == 29 and trunc and not term and not info["stalled"]  # idle the whole time, ended only by the cap
+    ns = dict(action_mode="offset", num_angles=None, resync=False, recenter_cursor="off", stall_steps=None,
+              fall_penalty=None, death_penalty=None, no_death=False)
+    assert _apply_overrides(EnvConfig(), argparse.Namespace(**ns)).stall_steps is None
+    assert _apply_overrides(EnvConfig(), argparse.Namespace(**{**ns, "stall_steps": 200})).stall_steps == 200
+    assert _apply_overrides(EnvConfig(), argparse.Namespace(**{**ns, "stall_steps": 0})).stall_steps is None
+
+
+def test_one_line_per_episode_and_episode_limit(tmp_path, capsys):
+    import csv
+    from agent.train import main
+
+    run = str(tmp_path / "run")
+    args = ["--env", "mock", "--points", "mock", "--stage-size", "3", "--run-dir", run, "--no-transitions",
+            "--print-every", "1000"]
+    main(args + ["--episodes", "12"])  # a number of episodes instead of steps
+    out = capsys.readouterr().out
+    lines = [ln for ln in out.splitlines() if ln.startswith("ep ")]
+    assert len(lines) == 12 and [int(ln.split("|")[0].split()[1]) for ln in lines] == list(range(12))
+    rows = list(csv.DictReader(open(os.path.join(run, "episodes.csv"))))
+    assert len(rows) == 12
+    for ln, row in zip(lines, rows):
+        want = "Success" if row["success"] == "1" else "Died" if row["died"] == "1" else "Step cap"
+        assert f"| {want}" in ln
+    assert "<== first" not in out  # no markers on the lines; the end-of-run summary has the first episodes
+    summary1 = out[out.index("Run finished"):]
+    for name in ("Success", "Died", "Step cap"):
+        seen = [ln for ln in lines if f"| {name}" in ln]
+        want = f"first at episode {int(seen[0].split('|')[0].split()[1])}" if seen else "not yet"
+        assert want in [ln for ln in summary1.splitlines() if ln.strip().startswith(name + ":")][0]
+    # resuming adds N more episodes and doesn't mark outcomes that already happened
+    main(args + ["--episodes", "5", "--resume"])
+    out2 = capsys.readouterr().out
+    lines2 = [ln for ln in out2.splitlines() if ln.startswith("ep ")]
+    assert len(lines2) == 5 and int(lines2[0].split("|")[0].split()[1]) == 12
+    assert "<== first" not in out2
+    assert "random actions" in lines2[0] and "so far" not in lines2[0]  # no running totals on the lines
+    # the totals are printed once, at the end of the run
+    summary = out2[out2.index("Run finished"):]
+    assert "Run finished: 5 episodes this run" in summary
+    for name in ("Success", "Died", "Step cap"):
+        assert f"  {name}: " in summary
+    assert "first at episode" in summary or "not yet" in summary
+    assert out.count("Run finished") == 1 and out2.count("Run finished") == 1
+    assert len(list(csv.DictReader(open(os.path.join(run, "episodes.csv"))))) == 17
+
+
+def test_default_run_is_200_episodes(tmp_path):
+    ap_steps = []
+    import agent.train as T
+
+    orig = T.train
+    T.train = lambda env, agent, args, extra, cur=None: ap_steps.append((args.steps, args.episodes))
+    try:
+        T.main(["--env", "mock", "--points", "mock", "--run-dir", str(tmp_path / "x"), "--no-transitions"])
+        T.main(["--env", "mock", "--points", "mock", "--run-dir", str(tmp_path / "x"), "--no-transitions", "--episodes", "3"])
+    finally:
+        T.train = orig
+    assert ap_steps == [(None, 200), (None, 3)]
+
+
+def test_plot_learning_reads_partial_csv(tmp_path):
+    from agent.plot_learning import main as plot_main, read_episodes, summarize
+
+    csv_path = tmp_path / "episodes.csv"
+    csv_path.write_text(
+        "episode,env_steps,length,return,success,died,falls,stalled,best_progress,route_length,best_height,"
+        "start_height,epsilon,mean_loss,wall_s,stage,n_stages,start_index,goal_index,from_frontier,stage_success_rate,advanced\n"
+        "0,50,50,-3.0,0,1,0,0,1.5,20.4,1,1,0.99,,0.1,1,4,11,12,1,0.0,0\n"
+        "1,120,70,-2.0,0,0,0,0,4.0,20.4,1,1,0.98,0.1,0.2,1,4,10,12,1,0.0,0\n"
+        "2,150,30,12.0,1,0,0,0,20.4,20.4,1,1,0.98,0.1,0.3,1,4,10,12,1,0.33,1\n"
+        "3,170,2")  # the last row is cut off mid-write
+    rows = read_episodes(str(csv_path))
+    assert len(rows) == 3  # the half-written row is ignored
+    text = summarize(rows)
+    assert "3 episodes" in text and "first success at episode 2" in text and "first died at episode 0" in text
+    assert summarize([]) == "No finished episodes yet."
+    pytest.importorskip("matplotlib")
+    plot_main([str(tmp_path), "--window", "2"])
+    assert (tmp_path / "learning_curves.png").stat().st_size > 1000
+    # a single episode also works
+    one = tmp_path / "one"
+    one.mkdir()
+    (one / "episodes.csv").write_text("episode,env_steps,length,return,success,died,stalled,best_progress\n0,10,10,1.0,0,0,0,2.0\n")
+    plot_main([str(one)])
+    assert (one / "learning_curves.png").exists()

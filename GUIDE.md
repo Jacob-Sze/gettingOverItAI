@@ -329,13 +329,55 @@ python -m agent.train --env game --sections sections.json --section s01
 ```
 
 After pressing Enter, **click into the game window** and leave the mouse alone. Until you do,
-the game is auto-paused and training waits. It prints a line every 10 episodes:
+the game is auto-paused and training waits. It prints **one line per episode**, with its number and
+how it ended:
 
 ```
-ep    10 | steps    1234 | eps 0.94 | return   1.23 | success 0 | progress  2.10 | falls 1 | loss 0.0123
+ep    41 | Success  |   87 steps | reward    4.32 | best progress  20.15 | random actions  93%
+ep    42 | Died     |   12 steps | reward  -14.10 | best progress   0.40 | random actions  93%
+ep    43 | Step cap | 1000 steps | reward  -22.67 | best progress  19.96 | random actions  93%
 ```
 
-`died` or `stalled` appear on the line when an episode ended that way.
+What each part means:
+
+| Part | Meaning |
+|---|---|
+| `ep 41` | Episode number (counting from 0, and carrying on after `--resume`). |
+| `Success` / `Died` / `Step cap` | How it ended: reached the goal, touched the water, or ran out of steps (`Stalled` only with `--stall-steps`). |
+| `87 steps` | Macro-actions in the episode (each holds the mouse for 0.16 s of game time). |
+| `reward` | The total reward the agent collected in the episode (the sum of its per-step rewards, including the success bonus and death penalty). Higher is better. |
+| `best progress` | The furthest the pot got along the route, in world units measured from the first point. The route's full length is in `episodes.csv`. |
+| `random actions` | The share of actions the agent picks at random to explore (epsilon). It starts near 100% and falls to 5% over the first 20,000 steps. |
+
+Every few episodes (`--print-every`, default 10) it also prints the curriculum stage and, on the
+real game, how close the cursor got to a screen edge.
+
+**Run length:** a session is **200 episodes** by default. `--episodes N` changes that (a resumed
+run adds N more). `--steps N` is an optional extra cap in macro-actions; with both, it stops at
+whichever comes first.
+
+When the run ends (or you press Ctrl+C) it prints the totals once:
+
+```
+Run finished: 200 episodes this run
+  Success: 3 (first at episode 41)
+  Died: 28 (first at episode 5)
+  Step cap: 169 (first at episode 0)
+```
+
+### Charts while training is still running
+
+```bat
+python -m agent.plot_learning runs\from_start
+```
+
+This reads `episodes.csv` (written after every episode, so it works on a run that is still going,
+was stopped with Ctrl+C or crashed) and writes `runs\from_start\learning_curves.png`: the share
+of recent episodes that succeed, die or hit the step cap, best progress, and return, with green
+lines where the curriculum stage advanced. It also prints a text summary with the first
+success/death/step cap. `--window 30` changes the smoothing and `--show` opens a window. It needs
+`pip install matplotlib` (included in `requirements.txt`). A half-written last row is skipped, and a
+run with just one episode still plots.
 
 ### When an episode ends
 
@@ -344,7 +386,7 @@ ep    10 | steps    1234 | eps 0.94 | return   1.23 | success 0 | progress  2.10
 | The pot reaches the goal circle (any speed, unless the goal has a `max_speed`) | success (terminal, the potential ends at the goal's) | `success_bonus` (10). |
 | The player dies (touches the water by the start) | death (terminal) | `death_penalty` (10), plus the potential you had built up (the episode ends at the lowest potential, and no new-best bonus is paid on that step). Dying never beats staying alive. The next reset waits for the game's own respawn (~1 s, plus 1 s), then teleports to the section start. |
 | `--max-steps` macro-actions (default 1000, about 3 minutes of game time) | time limit (truncated) | The learner still bootstraps from the last state. |
-| `--stall-steps` steps with no new best progress (default 300, about 50 s) | stall (truncated) | Saves time when the pot is stuck at the bottom. `--stall-steps 0` turns it off. |
+| `--stall-steps N` steps with no new best progress (**off by default**) | stall (truncated) | Opt-in, e.g. `--stall-steps 300` (about 50 s), to save time when the pot is stuck. |
 
 **Falls, drops and going left never end an episode.** Climbing over an obstacle and dropping
 down its far side is progress along the route, and the reward treats it that way. Falling back
@@ -361,9 +403,10 @@ Useful options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--steps N` | 30000 | Macro-actions to train in this run (added on top when resuming). |
+| `--episodes N` | 200 | Episodes to train in this run (added on top when resuming). |
+| `--steps N` | off | Optional cap on macro-actions in this run; the run stops at whichever limit comes first. |
 | `--max-steps N` | 1000 | Episode length cap (truncation). |
-| `--stall-steps N` | 300 | End the episode (truncation) after N steps with no new best progress. 0 = off. |
+| `--stall-steps N` | off | Opt in: end the episode (truncation) after N steps with no new best progress. |
 | `--death-penalty X` | 10 | Penalty for a real death (the water). |
 | `--fall-penalty X` | 0 | Extra penalty for a big drop with no forward route progress. Off by default. |
 | `--num-angles N` | 48 | Hammer directions; actions = N × 2. `8` gives 16 actions and learns faster. |
@@ -414,60 +457,35 @@ game uses it (`--points other.txt` uses another file, and `--section s01` still 
 section). It prints `Read 50 points: (-44.30, -2.40), ..., (24.20, 47.20) from path.txt`, so check that
 count and the first and last points before you let it run.
 
-The run goes to `runs\curriculum\`. The points are the route's waypoints, so progress is measured
+The run goes to `runs\from_start\`. The points are the route's waypoints, so progress is measured
 along the whole route from point 0 and the reward is the fixed one (Phi = k * progress, death
 penalty, success bonus). Every episode starts with `resetat` at one of the points (with the usual
 start jitter), so no recording is needed. The route bends where your points bend: put a point
 wherever the climbable path turns, like waypoints.
 
-**Why a curriculum (CS 530):** the success reward is sparse, because the pot has to reach the final
-goal. A reverse curriculum shapes the *start-state distribution* instead of the reward: start a few
-moves from the goal, where success is common, and move the starts backward as the agent gets
-reliable (Florensa et al. 2017, "Reverse curriculum generation"). It is the same idea as value
-iteration propagating value backward from the goal, but driven by sampled starts.
+**Default behaviour:** every episode starts at point 0 and aims for the final point. The other
+points only guide the reward (progress along the route), so there is nothing to advance and no
+stage to track. The run is 200 episodes unless you say otherwise.
 
-| `--curriculum` | What it does |
-|---|---|
-| `reverse` (default) | Goal = final point. Stage 1 starts from the last 5 points, and each stage adds 5 more points backward until point 0 is included. |
-| `forward` | Stage 1 uses the first 5 points with the goal 5 points ahead. Each stage moves the goal 5 points further, until it is the final point. For comparing against reverse in the report. |
-| `none` | Every episode starts at point 0, goal = final point. The no-curriculum baseline. `--from-start` is the same thing with its own run folder. |
+**Optional forward curriculum (`--curriculum forward`):** stage 1 uses the first 5 points with the
+goal 5 points ahead, and each stage moves the goal 5 points further until it is the final point.
+It advances when at least 70% of the last 20 newest-stage episodes succeeded
+(`--stage-size 5`, `--advance-threshold 0.7`, `--advance-window 20`), and `--mix 0.2` starts 20%
+of episodes from earlier stages to limit forgetting. It goes to `runs\forward\`, prints
+`start N, goal M` on each episode line, and every `--print-every` episodes a stage line such as
+`stage 3/10 (forward): ...`. The stage is saved in `latest.pt`, so `--resume` continues at the same
+stage (it refuses a different points file, mode or `--stage-size`). The reverse curriculum
+(starting near the end) was removed.
 
-Settings: `--stage-size 5` (points per stage), `--advance-threshold 0.7` and `--advance-window 20`
-(advance when at least 70% of the last 20 episodes from the newest points succeeded), `--mix 0.2`
-(20% of episodes start from older stages, to limit forgetting; those don't count toward
-advancing), and `--goal-span N` (instead of the final point, the goal is the point N ahead of the
-start: `1` = reach the next point; `0` = off). With 50 points and the default stage size
-there are 10 stages. If a stage never reaches the threshold, training stays there: lower
-`--advance-threshold`, or raise `--stage-size` less aggressively, or add points.
-
-Each progress line is followed by `stage 3/10 (reverse): starts 29..48 (frontier 29..33), goal point 49,
-success 60% over 20 episodes`, and `[curriculum] advanced to ...` when the stage changes.
-`episodes.csv` gets the columns `stage` (1-based), `n_stages`, `start_index`, `goal_index`,
-`from_frontier`, `stage_success_rate` (rolling, current stage) and `advanced`; `best_progress` is
-measured from point 0 and `route_length` is the whole route. The stage is saved in
-`latest.pt`, so `--resume` continues at the same stage (it refuses a different points file or
-`--stage-size`). Evaluation (`--eval N --points points.json --resume`) always runs from point 0
-to the final goal.
+`episodes.csv` has the columns `stage`, `n_stages`, `start_index`, `goal_index`, `from_frontier`,
+`stage_success_rate` and `advanced` (in the default run: stage 1 of 1, start 0, goal the last
+point); `best_progress` is measured from point 0 and `route_length` is the whole route.
+Evaluation (`--eval N --points path.txt --resume`) always runs from point 0 to the final goal.
 
 **Goal radius and speed:** reaching the goal point is a success even while the pot is moving.
-`--goal-radius 1.0` sets how close counts (default 1.0), and `--goal-max-speed 0.5` optionally
+`--goal-radius 2.0` sets how close counts (default 2.0), and `--goal-max-speed 0.5` optionally
 also requires a slow pot (default: no speed check). `path.txt` has no place for these, so use the
 flags (or `points.json`).
-
-**Plain DQN from the beginning, using the 50 points (no curriculum):** add `--from-start`. Every
-episode starts at point 0 and aims for the final point, the points are only the route for the
-progress reward, and nothing advances. It is the same as `--curriculum none`, and it keeps its own
-folder so it doesn't mix with a curriculum run:
-
-```bat
-python -m agent.train --env game --from-start --io-dir "<game folder>\agent_io"
-```
-
-The run goes to `runs\from_start\` (the curriculum run uses `runs\curriculum\`), with its own
-`episodes.csv` (`start_index` always 0, `goal_index` the last point, `stage` 1 of 1), `latest.pt`
-and replay buffer. The stall limit (300 steps with no new best progress) and the 1000-step cap are
-the same as in every other run. A checkpoint remembers its mode, so a `from_start` checkpoint
-refuses to resume as a curriculum run. This is the baseline to compare the curriculum against.
 
 Try it without the game: `python -m agent.train --env mock --points mock --stage-size 3` (the mock
 has its own points and never picks up `path.txt`).
@@ -526,7 +544,7 @@ more steps, and the CSV logs keep appending.
 ### Try it without the game (any OS)
 
 ```bat
-python -m agent.train --env mock --section ledge1 --steps 30000
+python -m agent.train --env mock --section ledge1 --episodes 200
 ```
 
 The mock has built-in sections `ledge1` to `ledge6` and does not need `--sections`. It is a toy
@@ -561,6 +579,7 @@ On the mock, training also keeps `best.pt` (the best greedy policy so far), so y
 | `runs\<section>\latest.pt` | Latest checkpoint: networks, optimizer, step and episode counters, random state. |
 | `runs\<section>\latest_buffer.npz` | Replay buffer saved with it. |
 | `runs\<section>\episodes.csv` | One row per episode: `episode, env_steps, length, return, success, died, falls, stalled, best_progress, route_length, best_height, start_height, epsilon, mean_loss, wall_s`, and with `--points` also `stage, n_stages, start_index, goal_index, from_frontier, stage_success_rate, advanced`. Use it for learning curves. |
+| `runs\<section>\learning_curves.png` | Written by `python -m agent.plot_learning` (see section 6). |
 | `runs\<section>\transitions.csv` | One row per macro-action: raw mod frame before and after, action, reward, terminated, truncated, frames held. For a later dynamics model. |
 | `runs\<section>\best.pt` | Mock only. |
 | `<I/O folder>\slots\<slot>.txt` | Saved section starts (`s01.txt`, `s02.txt`, ...), one line per body. |
