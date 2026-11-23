@@ -377,7 +377,7 @@ It starts with `Read N episodes from <path>` so you can see which file it used.
 This reads `episodes.csv` (written after every episode, so it works on a run that is still going,
 was stopped with Ctrl+C or crashed) and writes `runs\path\learning_curves.png`: the share
 of recent episodes that succeed, die or hit the step cap, best progress, return, and the training loss (dots per episode plus a rolling average), with green
-lines where the curriculum stage advanced. The loss is also written on its own as `loss_curve.png`
+lines where the curriculum stage advanced. The Q-values (the mean over each episode's steps of the largest Q-value and of the chosen action's Q-value) get their own panel and `q_curve.png`. The loss is also written on its own as `loss_curve.png`
 (skipped until some episode has a loss, because learning starts after the first 1,000 steps). It
 also prints a text summary with the first
 success/death/step cap. `--window 30` changes the smoothing and `--show` opens a window. It needs
@@ -563,12 +563,17 @@ world for testing the pipeline, not the game's physics.
 
 ## 7. Evaluating and the random baseline
 
-Evaluation runs greedy episodes with no exploration and no training, and saves nothing. As with
+Evaluation runs greedy episodes (epsilon 0) with no training. It loads the saved model from the run
+folder automatically (`runs\path\latest.pt`, or the folder from `--section` / `--run-dir`) and
+writes `eval_dqn.csv` there (one row per episode, then the success rate and mean best progress). As with
 training, click into the game window after pressing Enter.
 
 ```bat
 :: trained model (latest checkpoint of s01)
-python -m agent.train --env game --sections sections.json --section s01 --eval 20 --resume
+python -m agent.train --env game --sections sections.json --section s01 --eval 20
+
+:: the route model in runs\path
+python -m agent.train --env game --io-dir "<game folder>\agent_io" --eval 20
 
 :: random baseline on the same section (no model needed)
 python -m agent.train --env game --sections sections.json --section s01 --eval 20 --policy random
@@ -576,7 +581,7 @@ python -m agent.train --env game --sections sections.json --section s01 --eval 2
 
 Each episode prints `eval ep N: success ..., died ..., steps ..., best progress ..., height gained ..., return ...`,
 then a JSON summary with `success_rate`, `death_rate`, `mean_steps`, `mean_best_progress`, `route_length`,
-`mean_height_gain` and `mean_return`. To keep it, add `> runs\s01\eval_dqn.txt` to the end.
+`mean_height_gain` and `mean_return`. The random baseline writes `eval_random.csv`.
 Use the same `--eval N` and `--seed` for both so the comparison is fair.
 
 On the mock, training also keeps `best.pt` (the best greedy policy so far), so you can use

@@ -1,6 +1,6 @@
 """Learning curves from a run's episodes.csv. Works on a run that is still going or was interrupted.
 
-    python -m agent.plot_learning runs/path            # writes learning_curves.png and loss_curve.png
+    python -m agent.plot_learning runs/path            # writes learning_curves.png, loss_curve.png and q_curve.png
     python -m agent.plot_learning runs/path --window 30 --show
 
 The CSV is flushed after every episode, so you can run this while training. A half-written last
@@ -16,7 +16,7 @@ import os
 from typing import Dict, List, Optional
 
 NUMERIC = ("episode", "env_steps", "length", "return", "success", "died", "stalled", "best_progress",
-           "route_length", "epsilon", "mean_loss", "stage", "start_index", "advanced")
+           "route_length", "epsilon", "mean_loss", "mean_max_q", "mean_chosen_q", "stage", "start_index", "advanced")
 
 
 def read_episodes(path: str) -> List[Dict[str, Optional[float]]]:
@@ -92,6 +92,45 @@ def draw_loss(ax, rows, window: int) -> bool:
     return True
 
 
+def draw_q(ax, rows, window: int) -> bool:
+    """Per episode: the mean over its steps of the largest Q-value (the agent's estimate of the best
+    achievable return) and of the Q-value of the action it took, each with a rolling average."""
+    ax.set_ylabel("Q-value (mean per episode)")
+    got = False
+    for key, color, label in (("mean_max_q", "C0", "max Q"), ("mean_chosen_q", "C2", "Q of chosen action")):
+        pts = [(int(r["episode"]), r[key]) for r in rows if r.get(key) is not None]
+        if not pts:
+            continue
+        got = True
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        ax.plot(xs, ys, ".", color=color, alpha=0.25, markersize=4)
+        ax.plot(xs, rolling(ys, window), color=color, label=f"{label} (rolling {window})")
+    if got:
+        ax.legend(loc="upper left")
+    else:
+        ax.text(0.5, 0.5, "no Q-values logged in this run", ha="center", va="center", transform=ax.transAxes)
+    return got
+
+
+def plot_q(rows, out_path: str, window: int = 20) -> Optional[str]:
+    """q_curve.png: the Q-values alone. None if this run didn't log any."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    if not any(r.get("mean_max_q") is not None for r in rows):
+        return None
+    fig, ax = plt.subplots(figsize=(9, 4))
+    draw_q(ax, rows, window)
+    ax.set_xlabel("episode")
+    ax.set_title("Q-values per episode")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+    return out_path
+
+
 def plot_loss(rows, out_path: str, window: int = 20) -> Optional[str]:
     """loss_curve.png: the loss alone. None if no episode has a loss yet."""
     import matplotlib
@@ -120,7 +159,7 @@ def plot(rows, out_path: str, window: int = 20, show: bool = False) -> str:
 
     ep = [int(r["episode"]) for r in rows]
     has_stage = any(r.get("advanced") for r in rows)
-    fig, axes = plt.subplots(4, 1, figsize=(9, 13), sharex=True)
+    fig, axes = plt.subplots(5, 1, figsize=(9, 16), sharex=True)
 
     ax = axes[0]
     ax.plot(ep, rolling([1.0 if r.get("success") else 0.0 for r in rows], window), label="success")
@@ -146,7 +185,8 @@ def plot(rows, out_path: str, window: int = 20, show: bool = False) -> str:
     ax.set_ylabel("return")
 
     draw_loss(axes[3], rows, window)
-    axes[3].set_xlabel("episode")
+    draw_q(axes[4], rows, window)
+    axes[4].set_xlabel("episode")
 
     if has_stage:
         for r in rows:
@@ -184,6 +224,8 @@ def main(argv=None) -> None:
         loss_out = os.path.join(os.path.dirname(os.path.abspath(out)), "loss_curve.png")
         wrote = plot_loss(rows, loss_out, max(1, args.window))
         print("Wrote", wrote) if wrote else print("No loss recorded yet, so no loss_curve.png.")
+        q_out = plot_q(rows, os.path.join(os.path.dirname(os.path.abspath(out)), "q_curve.png"), max(1, args.window))
+        print("Wrote", q_out) if q_out else print("No Q-values in this run, so no q_curve.png.")
     except ImportError:
         raise SystemExit("matplotlib is needed for the picture: pip install matplotlib") from None
 

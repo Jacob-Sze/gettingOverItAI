@@ -14,7 +14,7 @@ import os
 from .protocol import Frame
 
 EPISODE_COLS = ["episode", "env_steps", "length", "return", "success", "died", "falls", "stalled", "best_progress", "route_length",
-                "best_height", "start_height", "epsilon", "mean_loss", "wall_s",
+                "best_height", "start_height", "epsilon", "mean_loss", "wall_s", "mean_max_q", "mean_chosen_q",
                 # curriculum runs only (empty otherwise)
                 "stage", "n_stages", "start_index", "goal_index", "from_frontier", "stage_success_rate", "advanced"]
 

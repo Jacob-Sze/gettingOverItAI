@@ -17,6 +17,7 @@ Evaluate: --eval N [--policy random].
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import time
@@ -119,8 +120,9 @@ def make_env(args, section="from-args") -> GOIEnv:
     return GOIEnv(GameBackend(cfg), cfg, section=section, seed=args.seed)
 
 
-def run_eval(env: GOIEnv, agent, episodes: int, policy: str, seed: int) -> dict:
+def run_eval(env: GOIEnv, agent, episodes: int, policy: str, seed: int, csv_path: Optional[str] = None) -> dict:
     rng = np.random.default_rng(seed)
+    rows = []
     gains, returns, succ, died, prog, lengths = [], [], [], [], [], []
     for ep in range(episodes):
         obs = env.reset()
@@ -137,6 +139,8 @@ def run_eval(env: GOIEnv, agent, episodes: int, policy: str, seed: int) -> dict:
         died.append(info["died"])
         prog.append(info["best_progress"])
         lengths.append(n)
+        rows.append([ep, "Success" if info["success"] else "Died" if info["died"] else "Step cap",
+                     n, round(prog[-1], 4), round(ret, 4)])
         print(f"eval ep {ep}: success {int(info['success'])}, died {int(info['died'])}, steps {n}, best progress {prog[-1]:.2f}, "
               f"height gained {gains[-1]:.2f}, return {ret:.2f}")
     out = {"policy": policy, "episodes": episodes, "section": env.section.name if env.section else None,
@@ -145,6 +149,15 @@ def run_eval(env: GOIEnv, agent, episodes: int, policy: str, seed: int) -> dict:
            "route_length": env.section.route.length if env.section else None,
            "mean_height_gain": float(np.mean(gains)), "mean_return": float(np.mean(returns))}
     print(json.dumps(out, indent=2))
+    if csv_path:
+        os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
+        with open(csv_path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["episode", "outcome", "steps", "best_progress", "return"])
+            w.writerows(rows)
+            w.writerow([])
+            w.writerow(["success_rate", out["success_rate"], "mean_best_progress", out["mean_best_progress"], ""])
+        print(f"Wrote {csv_path}", flush=True)
     return out
 
 
@@ -230,8 +243,11 @@ def train(env: GOIEnv, agent: DQNAgent, args, extra: dict, cur=None) -> None:
             obs = env.reset()
             start = env.frame.pot_y
             ret, losses, length, falls = 0.0, [], 0, 0
+            max_qs, chosen_qs = [], []
             while True:
                 a = agent.act(obs)
+                max_qs.append(float(np.max(agent.last_q)))
+                chosen_qs.append(float(agent.last_q[a]))
                 prev = env.frame
                 obs2, r, term, trunc, info = env.step(a)
                 loss = agent.observe(obs, a, r, obs2, term)
@@ -260,7 +276,8 @@ def train(env: GOIEnv, agent: DQNAgent, args, extra: dict, cur=None) -> None:
                         route_length=round(cur.total_length if cur is not None else env.section.route.length, 4) if env.section else None,
                         best_height=round(info["best_height"], 4), start_height=round(start, 4),
                         epsilon=round(eps, 4), mean_loss=None if ml is None else round(ml, 5),
-                        wall_s=round(time.time() - t0, 1), **cur_cols)
+                        wall_s=round(time.time() - t0, 1),
+                        mean_max_q=round(float(np.mean(max_qs)), 3), mean_chosen_q=round(float(np.mean(chosen_qs)), 3), **cur_cols)
             outcome = episode_outcome(info, ended)
             if outcome in counts:
                 counts[outcome] += 1
@@ -416,8 +433,13 @@ def main(argv=None) -> None:
         dcfg.double_dqn = False
     agent = DQNAgent(env.obs_dim, env.num_actions, dcfg)
     extra = {}
+    if args.eval and args.policy == "dqn" and not args.resume:
+        args.resume = "auto"  # evaluating a fresh random network is never what you want
     if args.resume == "auto":
         args.resume = os.path.join(args.run_dir, "latest.pt")
+        if args.eval and not os.path.exists(args.resume):
+            raise SystemExit(f"No trained model at {args.resume}. Train first, or pass --resume path\\to\\model.pt "
+                             f"(or --run-dir for the run folder).")
     if args.resume:
         extra = agent.load(args.resume, with_buffer=not args.no_save_buffer and not args.eval)
         if cur is not None and "curriculum" in extra:
@@ -428,7 +450,8 @@ def main(argv=None) -> None:
 
     try:
         if args.eval:
-            run_eval(env, agent, args.eval, args.policy, args.seed)
+            run_eval(env, agent, args.eval, args.policy, args.seed,
+                     os.path.join(args.run_dir, f"eval_{args.policy}.csv"))
             return
         os.makedirs(args.run_dir, exist_ok=True)
         with open(os.path.join(args.run_dir, "config.json"), "w") as f:

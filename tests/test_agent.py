@@ -1264,7 +1264,8 @@ def test_plot_learning_reads_partial_csv(tmp_path):
     pytest.importorskip("matplotlib")
     plot_main([str(tmp_path), "--window", "2"])
     assert (tmp_path / "learning_curves.png").stat().st_size > 1000
-    assert (tmp_path / "loss_curve.png").stat().st_size > 1000  # episodes 1 and 2 have a loss, episode 0 doesn't
+    assert (tmp_path / "loss_curve.png").stat().st_size > 1000
+    assert not (tmp_path / "q_curve.png").exists()  # this older CSV has no Q-values  # episodes 1 and 2 have a loss, episode 0 doesn't
     # a single episode also works
     one = tmp_path / "one"
     one.mkdir()
@@ -1301,3 +1302,38 @@ def test_plot_learning_says_which_file_it_read(tmp_path, capsys):
     pytest.importorskip("matplotlib")
     plot_main([str(tmp_path), "--out", str(tmp_path / "x.png")])
     assert f"episodes from {tmp_path / 'episodes.csv'}" in capsys.readouterr().out
+
+
+def test_eval_loads_the_saved_model_and_writes_a_csv(tmp_path, capsys):
+    import csv
+    from agent.train import main
+
+    run = str(tmp_path / "run")
+    base = ["--env", "mock", "--points", "mock", "--run-dir", run, "--no-transitions", "--print-every", "1000"]
+    with pytest.raises(SystemExit):  # nothing trained yet
+        main(base + ["--eval", "2"])
+    main(base + ["--episodes", "3"])
+    capsys.readouterr()
+    main(base + ["--eval", "4"])  # no --resume needed: it loads run/latest.pt
+    out = capsys.readouterr().out
+    assert out.count("eval ep") == 4 and "success_rate" in out
+    rows = [r for r in csv.reader(open(os.path.join(run, "eval_dqn.csv"))) if r]
+    assert rows[0][:3] == ["episode", "outcome", "steps"] and len(rows) == 4 + 1 + 1
+    assert len(list(csv.DictReader(open(os.path.join(run, "episodes.csv"))))) == 3  # eval doesn't touch training logs
+    main(base + ["--eval", "2", "--policy", "random"])
+    assert os.path.exists(os.path.join(run, "eval_random.csv"))
+
+
+def test_training_logs_q_values_and_plots_them(tmp_path):
+    import csv
+    from agent.plot_learning import main as plot_main
+    from agent.train import main
+
+    run = tmp_path / "run"
+    main(["--env", "mock", "--points", "mock", "--run-dir", str(run), "--no-transitions", "--print-every", "1000",
+          "--episodes", "5"])
+    rows = list(csv.DictReader(open(run / "episodes.csv")))
+    assert all(r["mean_max_q"] != "" and float(r["mean_max_q"]) >= float(r["mean_chosen_q"]) - 1e-6 for r in rows)
+    pytest.importorskip("matplotlib")
+    plot_main([str(run)])
+    assert (run / "q_curve.png").stat().st_size > 1000

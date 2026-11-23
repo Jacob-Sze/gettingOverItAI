@@ -110,9 +110,11 @@ class DQNAgent:
 
     def act(self, obs: np.ndarray, greedy: bool = False) -> int:
         eps = 0.0 if greedy else self.cfg.epsilon(self.steps)
+        q = self.q_values(obs)
+        self.last_q = q  # the Q-values behind this decision, for logging
         if self.rng.random() < eps:
             return int(self.rng.integers(self.num_actions))
-        return int(np.argmax(self.q_values(obs)))
+        return int(np.argmax(q))
 
     # --- learning ---
     def observe(self, obs, action, reward, next_obs, terminated: bool) -> Optional[float]:
