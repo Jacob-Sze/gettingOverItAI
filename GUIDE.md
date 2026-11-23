@@ -333,9 +333,9 @@ the game is auto-paused and training waits. It prints **one line per episode**, 
 how it ended:
 
 ```
-ep    41 | Success  |   87 steps | reward    4.32 | best progress  20.15 | random actions  93%
-ep    42 | Died     |   12 steps | reward  -14.10 | best progress   0.40 | random actions  93%
-ep    43 | Step cap | 1000 steps | reward  -22.67 | best progress  19.96 | random actions  93%
+ep    41 | Success  |   87 steps | reward 1062.30 | best progress  20.15 | epsilon 0.93 | loss 38.20
+ep    42 | Died     |   12 steps | reward -1004.10 | best progress   0.40 | epsilon 0.93 | loss 41.75
+ep    43 | Step cap | 1000 steps | reward  -22.67 | best progress  19.96 | epsilon 0.93 | loss 40.10
 ```
 
 What each part means:
@@ -347,7 +347,8 @@ What each part means:
 | `87 steps` | Macro-actions in the episode (each holds the mouse for 0.16 s of game time). |
 | `reward` | The total reward the agent collected in the episode (the sum of its per-step rewards, including the success bonus and death penalty). Higher is better. |
 | `best progress` | The furthest the pot got along the route, in world units measured from the first point. The route's full length is in `episodes.csv`. |
-| `random actions` | The share of actions the agent picks at random to explore (epsilon). It starts near 100% and falls to 5% over the first 20,000 steps. |
+| `epsilon` | The chance the agent picks a random action to explore. It starts at 1.00 and falls to 0.05 over the first 20,000 steps. |
+| `loss` | The mean training loss (Huber) over the episode's updates; `-` before learning starts. Values in the hundreds are normal while the success and death rewards are 1000. |
 
 Every few episodes (`--print-every`, default 10) it also prints the curriculum stage and, on the
 real game, how close the cursor got to a screen edge.
@@ -383,8 +384,8 @@ run with just one episode still plots.
 
 | Ends when | Kind | Notes |
 |---|---|---|
-| The pot reaches the goal circle (any speed, unless the goal has a `max_speed`) | success (terminal, the potential ends at the goal's) | `success_bonus` (10). |
-| The player dies (touches the water by the start) | death (terminal) | `death_penalty` (10), plus the potential you had built up (the episode ends at the lowest potential, and no new-best bonus is paid on that step). Dying never beats staying alive. The next reset waits for the game's own respawn (~1 s, plus 1 s), then teleports to the section start. |
+| The pot reaches the goal circle (any speed, unless the goal has a `max_speed`) | success (terminal, the potential ends at the goal's) | `success_bonus` (1000). |
+| The player dies (touches the water by the start) | death (terminal) | `death_penalty` (1000), plus the potential you had built up (the episode ends at the lowest potential, and no new-best bonus is paid on that step). Dying never beats staying alive. The next reset waits for the game's own respawn (~1 s, plus 1 s), then teleports to the section start. |
 | `--max-steps` macro-actions (default 1000, about 3 minutes of game time) | time limit (truncated) | The learner still bootstraps from the last state. |
 | `--stall-steps N` steps with no new best progress (**off by default**) | stall (truncated) | Opt-in, e.g. `--stall-steps 300` (about 50 s), to save time when the pot is stuck. |
 

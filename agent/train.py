@@ -253,7 +253,8 @@ def train(env: GOIEnv, agent: DQNAgent, args, extra: dict, cur=None) -> None:
             where = (f" | start {meta['start_index']}, goal {meta['goal_index']}"
                      if cur is not None and cur.cfg.mode != "none" else "")
             print(f"ep {episode:5d} | {outcome:<8} | {length:4d} steps | reward {ret:7.2f} | "
-                  f"best progress {info['best_progress']:6.2f} | random actions {eps:4.0%}{where}", flush=True)
+                  f"best progress {info['best_progress']:6.2f} | epsilon {eps:.2f} | "
+                  f"loss {'-' if ml is None else f'{ml:.2f}'}{where}", flush=True)
             if episode % args.print_every == 0:
                 if cur is not None and cur.cfg.mode != "none":
                     print(f"         {cur.describe()}")

@@ -296,7 +296,6 @@ class GameBackend:
         fr = self._next()
         if not fr.dying and fr.deaths == self._deaths_handled:
             return
-        print("[agent] died, waiting for the game's own reset", flush=True)
         while fr.dying:
             fr = self._next()
         t0 = fr.time

@@ -58,7 +58,7 @@ class EnvConfig:
     gamma: float = 0.99  # must match the agent's gamma for shaping to be policy-invariant
     progress_shaping: float = 1.0  # k
     new_max_bonus: float = 2.0  # per unit of progress beyond the best this episode
-    success_bonus: float = 10.0  # pot reaches the goal circle (sections only)
+    success_bonus: float = 1000.0  # pot reaches the goal circle (sections only)
     # A fall (airborne phase landing >= fall_threshold below its highest point) is only counted in
     # the logs; fall_penalty is charged only if the landing made no forward progress.
     fall_threshold: float = 3.0
@@ -67,7 +67,7 @@ class EnvConfig:
     # the water by the start). The optional checks below also count falling more than
     # death_below_start below the start, or death_behind_start behind it (against the route's first
     # direction), as death. Sections can override both.
-    death_penalty: float = 10.0
+    death_penalty: float = 1000.0
     death_below_start: Optional[float] = None
     death_behind_start: Optional[float] = None
     death_settle_s: float = 1.0  # after a real death, let the game's own reset finish this long before ours

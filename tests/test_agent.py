@@ -1220,7 +1220,7 @@ def test_one_line_per_episode_and_episode_limit(tmp_path, capsys):
     lines2 = [ln for ln in out2.splitlines() if ln.startswith("ep ")]
     assert len(lines2) == 5 and int(lines2[0].split("|")[0].split()[1]) == 12
     assert "<== first" not in out2
-    assert "random actions" in lines2[0] and "so far" not in lines2[0]  # no running totals on the lines
+    assert "epsilon" in lines2[0] and "loss" in lines2[0] and "random actions" not in lines2[0] and "so far" not in lines2[0]  # no running totals on the lines
     # the totals are printed once, at the end of the run
     summary = out2[out2.index("Run finished"):]
     assert "Run finished: 5 episodes this run" in summary
