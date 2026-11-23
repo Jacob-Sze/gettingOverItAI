@@ -16,7 +16,7 @@ except Exception:
 current_offset_x = 0.0
 current_offset_y = 0.0
 
-STORAGE_PATH = r"C:\Users\jacob\Documents\CS-530\storage.txt"
+STORAGE_PATH = os.path.join(os.path.expanduser("~"), "Documents", "CS-530", "storage.txt")
 NUM_ANGLES = 48
 
 # For relative hardware deltas, [5, 25, 80] gives short/medium/far impulses.

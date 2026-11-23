@@ -1,0 +1,363 @@
+"""Train or evaluate the DQN agent.
+
+Real game (Windows, game running with the mod):
+    python -m agent.train --env game --io-dir "<game folder>/agent_io"                 # path.txt curriculum
+    python -m agent.train --env game --from-start --io-dir ...                          # plain DQN over path.txt
+    python -m agent.train --env game --sections sections.json --section s01 --io-dir ...   # one section
+
+Mock (any OS, no game):
+    python -m agent.train --env mock --section ledge1 --steps 30000
+    python -m agent.train --env mock --points mock
+
+Run folders default to runs/<section>, runs/curriculum or runs/from_start.
+Pause: F8, Escape, or another window (the game freezes and no mouse input is sent).
+Stop: Ctrl+C once saves latest.pt and the replay buffer. Resume: --resume [path].
+Evaluate: --eval N [--policy random].
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+
+from .config import DQNConfig, EnvConfig, to_dict
+from .dqn import DQNAgent
+from .env import GOIEnv
+from .logger import RunLogger
+
+
+def load_section(args):
+    if not args.section:
+        return None
+    if args.sections:
+        from .sections import get_section
+
+        return get_section(args.sections, args.section)
+    if args.env == "mock":
+        from .mock_env import mock_sections
+
+        secs = {s.name: s for s in mock_sections()}
+        if args.section not in secs:
+            raise SystemExit(f"Unknown mock section '{args.section}'. Have: {sorted(secs)}")
+        return secs[args.section]
+    raise SystemExit("--section on the real game needs --sections sections.json")
+
+
+def _apply_overrides(cfg: EnvConfig, args) -> EnvConfig:
+    cfg.action_mode = args.action_mode
+    if args.num_angles is not None:
+        cfg.num_angles = args.num_angles
+    cfg.resync_offset = args.resync
+    cfg.recenter_cursor = args.recenter_cursor
+    if args.stall_steps is not None:
+        cfg.stall_steps = args.stall_steps or None
+    if args.fall_penalty is not None:
+        cfg.fall_penalty = args.fall_penalty
+    if args.death_penalty is not None:
+        cfg.death_penalty = args.death_penalty
+    if args.no_death:
+        cfg.death_below_start = cfg.death_behind_start = None
+    return cfg
+
+
+def build_curriculum(args):
+    """Curriculum over a points file (or "mock" for the mock staircase), or None."""
+    if not args.points:
+        return None
+    from .curriculum import Curriculum, CurriculumConfig, describe_points, load_points
+
+    opts = {}
+    if args.points == "mock":
+        if args.env != "mock":
+            raise SystemExit("--points mock is only for --env mock")
+        from .mock_env import mock_points
+
+        pts = mock_points()
+        opts = {"goal_radius": 0.7}
+    else:
+        try:
+            pts, opts = load_points(args.points)
+        except FileNotFoundError:
+            raise SystemExit(f"Points file '{args.points}' not found (looked in {os.getcwd()}).") from None
+        except ValueError as e:
+            raise SystemExit(f"Could not read the points file: {e}") from None
+        print(f"Read {describe_points(pts)} from {args.points}", flush=True)
+    cc = CurriculumConfig(mode=args.curriculum, stage_size=args.stage_size, threshold=args.advance_threshold,
+                          window=args.advance_window, mix=args.mix, goal_span=args.goal_span)
+    for k in ("goal_radius", "goal_max_speed"):  # points.json may set them; the command line wins
+        if opts.get(k) is not None:
+            setattr(cc, k, float(opts[k]))
+    if args.goal_radius is not None:
+        cc.goal_radius = args.goal_radius
+    if args.goal_max_speed is not None:
+        cc.goal_max_speed = args.goal_max_speed
+    return Curriculum(pts, cc, seed=args.seed)
+
+
+def make_env(args, section="from-args") -> GOIEnv:
+    if isinstance(section, str):
+        section = load_section(args)
+    if args.env == "mock":
+        from .mock_env import MockBackend
+
+        cfg = EnvConfig(max_steps=args.max_steps or (150 if section else 200), stall_steps=60, pos_center=(9.0, 4.0),
+                        pos_scale=(10.0, 5.0), obs_mode=args.obs_mode)
+        _apply_overrides(cfg, args)
+        return GOIEnv(MockBackend(cfg, seed=args.seed), cfg, section=section, seed=args.seed)
+    from .actions import GameBackend
+
+    cfg = EnvConfig(obs_mode=args.obs_mode, time_scale=args.time_scale)
+    if args.io_dir:
+        cfg.io_dir = args.io_dir
+    if args.max_steps:
+        cfg.max_steps = args.max_steps
+    _apply_overrides(cfg, args)
+    return GOIEnv(GameBackend(cfg), cfg, section=section, seed=args.seed)
+
+
+def run_eval(env: GOIEnv, agent, episodes: int, policy: str, seed: int) -> dict:
+    rng = np.random.default_rng(seed)
+    gains, returns, succ, died, prog, lengths = [], [], [], [], [], []
+    for ep in range(episodes):
+        obs = env.reset()
+        ret, start, n = 0.0, env.frame.pot_y, 0
+        while True:
+            a = int(rng.integers(env.num_actions)) if policy == "random" else agent.act(obs, greedy=True)
+            obs, r, term, trunc, info = env.step(a)
+            ret, n = ret + r, n + 1
+            if term or trunc:
+                break
+        gains.append(info["best_height"] - start)
+        returns.append(ret)
+        succ.append(info["success"])
+        died.append(info["died"])
+        prog.append(info["best_progress"])
+        lengths.append(n)
+        print(f"eval ep {ep}: success {int(info['success'])}, died {int(info['died'])}, steps {n}, best progress {prog[-1]:.2f}, "
+              f"height gained {gains[-1]:.2f}, return {ret:.2f}")
+    out = {"policy": policy, "episodes": episodes, "section": env.section.name if env.section else None,
+           "success_rate": float(np.mean(succ)), "death_rate": float(np.mean(died)), "mean_steps": float(np.mean(lengths)),
+           "mean_best_progress": float(np.mean(prog)),
+           "route_length": env.section.route.length if env.section else None,
+           "mean_height_gain": float(np.mean(gains)), "mean_return": float(np.mean(returns))}
+    print(json.dumps(out, indent=2))
+    return out
+
+
+def train(env: GOIEnv, agent: DQNAgent, args, extra: dict, cur=None) -> None:
+    log = RunLogger(args.run_dir, log_transitions=not args.no_transitions)
+    episode = extra.get("episode", 0)
+    t0 = time.time()
+    target_steps = agent.steps + args.steps
+    best_eval = -1e9
+    try:
+        def checkpoint_extra(**more) -> dict:
+            d = {"episode": episode, **more}
+            if cur is not None:
+                d["curriculum"] = cur.state_dict()
+            return d
+
+        while agent.steps < target_steps:
+            meta = {}
+            if cur is not None:
+                sec, meta = cur.sample()
+                env.set_section(sec)
+            obs = env.reset()
+            start = env.frame.pot_y
+            ret, losses, length, falls = 0.0, [], 0, 0
+            while True:
+                a = agent.act(obs)
+                prev = env.frame
+                obs2, r, term, trunc, info = env.step(a)
+                loss = agent.observe(obs, a, r, obs2, term)
+                if loss is not None:
+                    losses.append(loss)
+                log.transition(episode, length, prev, a, r, info["frame"], term, trunc, info["frames_held"])
+                obs, ret, length = obs2, ret + r, length + 1
+                falls += info["falls"]
+                if agent.steps % args.checkpoint_every == 0:
+                    agent.save(os.path.join(args.run_dir, "latest.pt"), checkpoint_extra(),
+                               with_buffer=not args.no_save_buffer)
+                if term or trunc or agent.steps >= target_steps:
+                    break
+            eps = agent.cfg.epsilon(agent.steps)
+            ml = float(np.mean(losses)) if losses else None
+            cur_cols, advanced = {}, False
+            if cur is not None:
+                advanced = cur.record(bool(info["success"]), bool(meta["from_frontier"]))
+                cur_cols = dict(meta, stage=meta["stage"] + 1, stage_success_rate=None if cur.last_rate is None else round(cur.last_rate, 3),
+                                advanced=int(advanced))
+            log.episode(episode=episode, env_steps=agent.steps, length=length, **{"return": round(ret, 4)},
+                        success=int(info["success"]), died=int(info["died"]), falls=falls,
+                        stalled=int(info["stalled"]),
+                        best_progress=round(info["best_progress"], 4),
+                        route_length=round(cur.total_length if cur is not None else env.section.route.length, 4) if env.section else None,
+                        best_height=round(info["best_height"], 4), start_height=round(start, 4),
+                        epsilon=round(eps, 4), mean_loss=None if ml is None else round(ml, 5),
+                        wall_s=round(time.time() - t0, 1), **cur_cols)
+            if episode % args.print_every == 0:
+                print(f"ep {episode:5d} | steps {agent.steps:7d} | eps {eps:.2f} | return {ret:7.2f} | "
+                      f"success {int(info['success'])} | progress {info['best_progress']:5.2f} | "
+                      f"falls {falls} | {'died | ' if info['died'] else ''}{'stalled | ' if info['stalled'] else ''}"
+                      f"loss {ml if ml is not None else float('nan'):.4f}")
+                if cur is not None:
+                    print(f"         {cur.describe()}")
+            if advanced:
+                print(f"[curriculum] advanced to {cur.describe()}", flush=True)
+                guard = getattr(getattr(env, "backend", None), "cursor", None)
+                if guard is not None and guard.available:
+                    print(f"         {guard.summary()}")
+            episode += 1
+            # Keep the best greedy policy too (only cheap on the mock; on the game it costs real time).
+            if args.env == "mock" and cur is None and args.eval_every and episode % args.eval_every == 0:
+                h = np.mean([_greedy_score(env, agent) for _ in range(5)])
+                if h > best_eval:
+                    best_eval = h
+                    agent.save(os.path.join(args.run_dir, "best.pt"), {"episode": episode, "eval_height": h})
+    except KeyboardInterrupt:
+        # The unfinished episode is dropped (its transitions are already in the buffer).
+        # The next run starts a fresh episode from the section start.
+        print("Interrupted, saving checkpoint (don't press Ctrl+C again)...")
+        episode += 1
+    finally:
+        path = os.path.join(args.run_dir, "latest.pt")
+        agent.save(path, checkpoint_extra(), with_buffer=not args.no_save_buffer)
+        log.close()
+        print(f"Saved {path} at step {agent.steps}" + ("" if args.no_save_buffer else f" with {len(agent.buffer)} "
+              "buffered transitions") + f". Resume with --resume --run-dir {args.run_dir}")
+
+
+def _greedy_score(env: GOIEnv, agent: DQNAgent) -> float:
+    """Success counts most, then fewer steps; without a section, height gained."""
+    obs = env.reset()
+    start, n = env.frame.pot_y, 0
+    while True:
+        obs, _, term, trunc, info = env.step(agent.act(obs, greedy=True))
+        n += 1
+        if term or trunc:
+            if env.section is None:
+                return info["best_height"] - start
+            return (100.0 - 0.1 * n) if info["success"] else info["best_progress"]
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--env", choices=["mock", "game"], default="mock")
+    ap.add_argument("--io-dir", help="folder with state.txt/command.txt (default: $GOI_IO_DIR or ./agent_io)")
+    ap.add_argument("--sections", help="sections.json (real game; mock has built-in ledge1..ledge6)")
+    ap.add_argument("--section", help="train one model for this section")
+    ap.add_argument("--points", default=None,
+                    help="curriculum: a file of ordered rest poses, start first and goal last (path.txt, one 'x, y' per "
+                         "line, or points.json), or 'mock' with --env mock. One model for the whole route. Default on the "
+                         "real game: path.txt in the current folder, if it exists and --section isn't given.")
+    ap.add_argument("--curriculum", choices=["reverse", "forward", "none"], default="reverse",
+                    help="with --points: reverse = start near the goal and grow backward (default); forward = move the "
+                         "goal outward from the start; none = always start at point 0")
+    ap.add_argument("--from-start", action="store_true",
+                    help="plain DQN from the beginning with the points as the route: every episode starts at point 0 and "
+                         "aims for the final point, no curriculum (same as --curriculum none; run dir runs/from_start)")
+    ap.add_argument("--stage-size", type=int, default=5, help="points added per curriculum stage")
+    ap.add_argument("--advance-threshold", type=float, default=0.7, help="success rate needed to advance a stage")
+    ap.add_argument("--advance-window", type=int, default=20, help="...measured over this many episodes of the stage")
+    ap.add_argument("--mix", type=float, default=0.2, help="share of episodes started from earlier stages")
+    ap.add_argument("--goal-span", type=int, default=0,
+                    help="0 = the mode's goal (final point for reverse); N = reach the point N ahead of the start")
+    ap.add_argument("--goal-radius", type=float, default=None,
+                    help="curriculum: success = the pot gets within this distance of the goal point (default 1.0)")
+    ap.add_argument("--goal-max-speed", type=float, default=None,
+                    help="curriculum: also require the pot slower than this in the goal (default: no speed check)")
+    ap.add_argument("--run-dir", default=None, help="default: runs/<section>, runs/curriculum or runs/default")
+    ap.add_argument("--steps", type=int, default=30_000, help="env steps (macro-actions) to train in this run; a resumed run adds these")
+    ap.add_argument("--max-steps", type=int, default=None, help="episode length cap (game default 1000)")
+    ap.add_argument("--action-mode", choices=["offset", "closed_loop"], default="offset",
+                    help="offset = dLearn.py mouse deltas (default); closed_loop = steer to calibrated targets")
+    ap.add_argument("--num-angles", type=int, default=None,
+                    help="hammer directions (default 48, as in dLearn.py; x2 radii = actions). 8 -> 16 actions, faster learning")
+    ap.add_argument("--recenter-cursor", choices=["off", "episode", "edge"], default="episode",
+                    help="put the OS cursor back at the game window's center: never, once per episode, or also "
+                         "before any move that would hit a screen edge (real game only)")
+    ap.add_argument("--resync", action="store_true",
+                    help="offset mode: correct offset drift from the reported hammer target")
+    ap.add_argument("--stall-steps", type=int, default=None,
+                    help="truncate after N steps with no new best progress; 0 = off (game default 300)")
+    ap.add_argument("--death-penalty", type=float, default=None, help="penalty when the pot falls out of the section")
+    ap.add_argument("--no-death", action="store_true", help="never end an episode for falling out of the section")
+    ap.add_argument("--fall-penalty", type=float, default=None,
+                    help="penalty per fall that lands with no forward route progress (default 0 = off)")
+    ap.add_argument("--obs-mode", choices=["basic", "full"], default="basic")
+    ap.add_argument("--time-scale", type=float, default=None, help="experimental game speed-up")
+    ap.add_argument("--resume", nargs="?", const="auto", default=None,
+                    help="continue training: no value = <run-dir>/latest.pt, or a .pt path")
+    ap.add_argument("--no-save-buffer", action="store_true",
+                    help="don't save/load the replay buffer with checkpoints (saved by default)")
+    ap.add_argument("--no-transitions", action="store_true", help="don't write transitions.csv")
+    ap.add_argument("--checkpoint-every", type=int, default=2_000)
+    ap.add_argument("--eval-every", type=int, default=25, help="mock only: greedy eval every N episodes")
+    ap.add_argument("--print-every", type=int, default=10)
+    ap.add_argument("--eval", type=int, default=0, help="run N evaluation episodes instead of training")
+    ap.add_argument("--policy", choices=["dqn", "random"], default="dqn")
+    ap.add_argument("--seed", type=int, default=0)
+    # a few DQN knobs worth sweeping
+    ap.add_argument("--lr", type=float, default=None)
+    ap.add_argument("--eps-decay-steps", type=int, default=None)
+    ap.add_argument("--learning-starts", type=int, default=None)
+    ap.add_argument("--no-double", action="store_true")
+    args = ap.parse_args(argv)
+    if args.from_start:
+        args.curriculum = "none"
+        if args.points is None and not args.section and args.env == "mock":
+            args.points = "mock"
+    if args.points is None and not args.section and args.env == "game" and os.path.exists("path.txt"):
+        args.points = "path.txt"
+        print("Using path.txt from the current folder for the curriculum (pass --section to train one section instead).")
+    if args.points and args.section:
+        raise SystemExit("Use either --points (one model, curriculum) or --section, not both.")
+    if args.run_dir is None:
+        args.run_dir = os.path.join("runs", args.section or (
+            ("from_start" if args.curriculum == "none" else "curriculum") if args.points else "default"))
+
+    cur = build_curriculum(args)
+    env = make_env(args, cur.full_section() if cur else "from-args")
+    dcfg = DQNConfig(seed=args.seed, gamma=env.cfg.gamma)
+    if args.lr is not None:
+        dcfg.lr = args.lr
+    if args.eps_decay_steps is not None:
+        dcfg.eps_decay_steps = args.eps_decay_steps
+    if args.learning_starts is not None:
+        dcfg.learning_starts = args.learning_starts
+    if args.no_double:
+        dcfg.double_dqn = False
+    agent = DQNAgent(env.obs_dim, env.num_actions, dcfg)
+    extra = {}
+    if args.resume == "auto":
+        args.resume = os.path.join(args.run_dir, "latest.pt")
+    if args.resume:
+        extra = agent.load(args.resume, with_buffer=not args.no_save_buffer and not args.eval)
+        if cur is not None and "curriculum" in extra:
+            cur.load_state_dict(extra["curriculum"])
+            print(f"Curriculum resumed: {cur.describe()}")
+        print(f"Resumed from {args.resume} at step {agent.steps} (episode {extra.get('episode', 0)}, "
+              f"epsilon {agent.cfg.epsilon(agent.steps):.2f}, buffer {len(agent.buffer)})")
+
+    try:
+        if args.eval:
+            run_eval(env, agent, args.eval, args.policy, args.seed)
+            return
+        os.makedirs(args.run_dir, exist_ok=True)
+        with open(os.path.join(args.run_dir, "config.json"), "w") as f:
+            json.dump({"env": to_dict(env.cfg), "dqn": to_dict(dcfg), "args": vars(args),
+                       "section": env.section.to_json() if env.section else None,
+                       "curriculum": ({"points": cur.points, **vars(cur.cfg)} if cur else None)}, f, indent=2)
+        if cur is not None:
+            print(f"Curriculum: {cur.n} points, route length {cur.total_length:.1f}. {cur.describe()}")
+        train(env, agent, args, extra, cur)
+    finally:
+        env.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,18 @@
+{
+  "sections": [
+    {
+      "name": "s01",
+      "start_slot": "s01",
+      "start_pos": [-44.3, -2.4],
+      "waypoints": [],
+      "goal": {"center": [-0.7, 5.9], "radius": 1.0}
+    },
+    {
+      "name": "s02",
+      "start_slot": "s02",
+      "start_pos": [-0.7, 5.9],
+      "waypoints": [],
+      "goal": {"center": [24.2, 47.2], "radius": 1.0}
+    }
+  ]
+}
