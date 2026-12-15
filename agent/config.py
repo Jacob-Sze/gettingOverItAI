@@ -71,7 +71,7 @@ class EnvConfig:
     death_below_start: Optional[float] = None
     death_behind_start: Optional[float] = None
     death_settle_s: float = 1.0  # after a real death, let the game's own reset finish this long before ours
-    step_penalty: float = 0  # optional time cost per step
+    step_penalty: float = .001  # optional time cost per step
 
     # --- episodes ---
     max_steps: int = 1000  # ~3 min of game time
