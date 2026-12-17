@@ -50,11 +50,11 @@ rigid-body physics with friction and contact, and progress is rare and easy to l
 Figure~\ref{fig:system} shows the whole system. We describe the system in four parts:
 \begin{enumerate}
   \item A \textbf{game interface}: a BepInEx
-    plugin that exports the pot and hammer state every frame, accepts reset and save
+    plugin that exposes the pot and hammer state every frame, accepts reset and save
     commands, and detects the game's own deaths and pauses.
   \item A \textbf{POMDP formulation} for the climb: a 12-feature observation of the pot and
     hammer, 16 actions (mouse offsets at 8 angles and 2 radii, each held for 0.16\,s), and a
-    potential-based reward for progress along a hand-placed route rather than height.
+    potential-based reward for progress along a hand-placed route.
   \item A \textbf{transformer Q-learning agent} (DTQN) that acts on a short history of observations
     to cope with what a single observation leaves out, trained one route section at a time with resets
     to section starts.
@@ -111,8 +111,7 @@ Unity frame:
   \item \textbf{Pot.} Position $(x,y)$ and linear velocity $(v_x,v_y)$ in world units, read from the body
     that the game's own sound script uses for the pot, so that we are sure to read the right body.
   \item \textbf{Hammer.} The position of the hammer head relative to the
-    pot; the direction of that offset as an angle, in whole degrees; and the angular velocity of player
-    body 5, which we take to be the hammer, clamped to $\pm360$°/s.
+    pot; the direction of that offset as an angle, in whole degrees; and the angular velocity of the hammer, clamped to $\pm360$°/s.
   \item \textbf{Contacts.} Whether the hammer touches anything outside the player's own body, from a
     physics query on the game's hammer collider, and whether the pot touches the ground, from the flag
     the game's sound script uses for scraping sounds.
@@ -272,8 +271,7 @@ ends where the next begins.}
 Underneath, the game can be represented as a Markov decision process $(\mathcal S,\mathcal A,P,R,\gamma)$. Its full
 state $s\in\mathcal S$ is the state of every rigid body, joint and contact in the physics engine, and
 the transition function $P$ is the physics itself. We use
-$\gamma=0.99$ per action, and we never write $P$ down.
-The agent does not see $s$. It sees an observation $o_t$, the 12 features below, that the mod computes
+$\gamma=0.99$ per action. $P$ is never formalized and the agent does not see $s$. It sees an observation $o_t$, the 12 features below, that the mod computes
 from part of $s$. Each section is therefore an episodic partially observable MDP (POMDP). A standard DQN would
 act on $o_t$ alone, treating the observation as if it were the state, which is only as good as $o_t$ is
 close to Markov. Our agent instead acts on a history of observations, $Q(o_{t-15},\dots,o_t,a)$, which
@@ -553,7 +551,7 @@ local route direction. The second term credits upward speed as the height it wil
 launch is rewarded when it happens rather than when the pot lands; the third does the same for speed
 along the route.
 
-Shaping of the form $\gamma\Phi(s')-\Phi(s)$ leaves the optimal policy unchanged, and it cannot be farmed. Going back and forth over the same rock earns
+Shaping of the form $\gamma\Phi(s')-\Phi(s)$ leaves the optimal policy unchanged, and it cannot be farmed. Going back and forth over the same obstacle earns
 nothing, because the gains and losses telescope. Two of our terms deviate from that guarantee,
 on purpose. (i) The \emph{new-best bonus} pays only the first time each unit of progress is reached in an
 episode; it depends on history, which is why the progress gap is part of the state. (ii) At a terminal state
@@ -643,7 +641,7 @@ when building targets, which keeps the agent from chasing actions that only look
 good because of noise.
 
 \paragraph{Keeping training stable} Q-learning with a neural network, bootstrapped targets and replayed
-data can diverge. We implement safeguards such as slowly updated target
+data can diverge. We implement safeguards such as periodically copied target
 networks, a Huber loss, gradient clipping, and the value rescaling of R2D2,
 which compresses the large goal bonus and the small per-step rewards into a range one network can fit.
 
