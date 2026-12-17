@@ -1,0 +1,67 @@
+\documentclass{article}
+
+% Final paper typeset with the NeurIPS 2026 style.
+% The [preprint] option shows author names and removes submission line numbers.
+\usepackage[preprint]{neurips_2026}
+
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{hyperref}       % hyperlinks
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+% \usepackage{microtype}      % microtypography
+\usepackage{xcolor}         % colors
+\usepackage{amsmath}
+\usepackage{graphicx}       % figures
+
+\title{Getting Over It: Deep Transformer Double Q-Learning to Climb in a Physics Game}
+
+\author{%
+  Connor Lum \\
+  Rutgers University \\
+  \texttt{ckl55@scarletmail.rutgers.edu} \\
+  \And
+  Jacob Sze \\
+  Rutgers University \\
+  \texttt{jms1200@scarletmail.rutgers.edu} \\
+}
+
+
+\begin{document}
+
+
+\maketitle
+
+
+\begin{abstract}
+\emph{Getting Over It with Bennett Foddy} is a physics-based climbing game played entirely with the mouse, where the player controls a man in a pot whose only way to move is by swinging a sledgehammer. A C\# mod loaded into the game's Unity runtime reads the physics state of the pot and hammer, communicates the state to a Python learner, and teleports the player to set positions at the beginning of each training episode. We pose the climb as a partially observable Markov decision process with 12 observed features, 16 macro-actions (mouse offsets held for 0.16\,s of game time), and a potential-based reward that follows a hand-placed route. The agent is a Deep Transformer Q-Network (DTQN): a causal transformer reads the last 16 observations and outputs the value of each action, trained with clipped double Q-learning, one route section at a time. We describe the interface and the modeling choices in detail as we learn the best way to represent this game as a reinforcement-learning environment.
+\end{abstract}
+
+
+
+\section{Introduction}
+
+\section{Turning the game into an environment}
+
+\section{Turning the climb into a partially observable MDP}
+
+\section{Agents}
+We train and test 3 distinct types of models to identify which model best handles the core gameplay loop.
+
+\subsection{Deep Q-Network}
+We begin with a deep Q-network, using the position of the pot, the position of the hammer, and the angular velocity of the hammer to represent the state space.
+
+\subsection{Deep Recurrent Q-Network}
+The next iteration of the \emph{Getting Over It} agent uses a deep recurrent Q-network so that the agent can remember past observations over time. This allows for information not easily extracted from one frame, such as momentum, to be used.
+
+\subsection{Deep Transformer Q-Network}
+This is our most recent and current iteration of the agent. Similar to the deep recurrent Q-network, it remembers past observations, but through the use of transformers and attention rather than a recurrent layer.
+
+\section{Experiment/Training}
+
+\section{Results}
+
+\section{Discussion and Limitations}
+\end{document}
