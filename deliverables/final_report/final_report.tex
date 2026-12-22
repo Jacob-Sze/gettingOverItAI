@@ -38,7 +38,7 @@
 
 
 \begin{abstract}
-\emph{Getting Over It with Bennett Foddy} is a physics-based climbing game played entirely with the mouse, where the player controls a man in a pot whose only way to move is by swinging a sledgehammer. A C\# mod loaded into the game's Unity runtime reads the physics state of the pot and hammer, communicates the state to a Python learner, and teleports the player to set positions at the beginning of each training episode. We pose the climb as a partially observable Markov decision process (POMDP) with 12 observed features, 16 actions (mouse offsets held for 0.16\,s of game time), and a potential-based reward that follows a hand-placed route. The agent is a Deep Transformer Q-Network (DTQN) --- a causal transformer that reads the last 16 observations and outputs the value of each action, trained with clipped double Q-learning, one route section at a time. We describe the interface and the modeling choices in detail as we learn the best way to represent this game as a reinforcement-learning environment.
+\emph{Getting Over It with Bennett Foddy} is a physics-based climbing game played entirely with the mouse, where the player controls a man in a pot whose only way to move is by swinging a sledgehammer. A C\# mod loaded into the game's Unity runtime reads the physics state of the pot and hammer, communicates the state to a Python learner, and teleports the player to set positions at the beginning of each training episode. We pose the climb as a partially observable Markov decision process (POMDP) with 12 observed features, 16 actions (mouse offsets held for 0.16\,s of game time), and a potential-based reward that follows a hand-placed route. The agent is a Deep Transformer Q-Network (DTQN) --- a causal transformer that reads the last 16 observations and outputs the value of each action, trained with clipped double Q-learning on sections of the route. We describe the interface and the modeling choices in detail as we learn the best way to represent this game as a reinforcement-learning environment.
 \end{abstract}
 
 \section{Introduction}
@@ -56,8 +56,7 @@ Figure~\ref{fig:system} shows the whole system. We describe the system in four p
     hammer, 16 actions (mouse offsets at 8 angles and 2 radii, each held for 0.16\,s), and a
     potential-based reward for progress along a hand-placed route.
   \item A \textbf{transformer Q-learning agent} (DTQN) that acts on a short history of observations
-    to cope with what a single observation leaves out, trained one route section at a time with resets
-    to section starts.
+    to cope with what a single observation leaves out, trained on sections of the route, with each episode starting at the section's start.
   \item \textbf{Tools} that turn training logs into the
     figures and tables to visualize progress.
 \end{enumerate}
@@ -145,8 +144,8 @@ Command & Effect \\
 The mod rewrites \texttt{agent\_io/state.txt} every frame with one comma-separated line of 20 fields; Python writes one-line commands to \texttt{command.txt}. The cost is a small, variable latency; in exchange, debugging is easier because both files can be opened and read directly.
 
 \subsection{Acting like a player}
-Initially, we considered the idea of allowing the mod to set the hammer target directly. In the end the agent moves the
-real mouse instead and each action is one relative mouse movement sent through the Windows API call
+Initially, we considered the idea of allowing the mod to set the hammer target directly. In the end, the agent moves the
+real mouse instead, and each action is one relative mouse movement sent through the Windows API call
 \texttt{mouse\_event}. This keeps the game's own input handling and hammer controller in the
 loop, so the agent cannot do anything a person could not. The price
 is that the training needs the game window in focus, and the cursor has to be
@@ -159,7 +158,7 @@ three sections, each from a recorded rest point to the next (Figure~\ref{fig:rou
 section we placed waypoints by hand along the route a human player takes, wherever the route bends
 (13, 9 and 26 waypoints; Figure~\ref{fig:route}). Together the three sections are 145 units of route
 and climb about 51 units, from the start to roughly the height of the last checkpoint recorded. An episode starts by teleporting the player to the section's start. It then waits until the pot is at rest (at least 0.3\,s, at most 3\,s), and ends when the pot enters a circle of radius 1 around the
-section's goal, when the player dies, or after 1000 steps.
+section's goal, when the player dies, or after 3000 steps.
 
 \begin{figure}[!htb]
 \centering
@@ -271,7 +270,7 @@ ends where the next begins.}
 Underneath, the game can be represented as a Markov decision process $(\mathcal S,\mathcal A,P,R,\gamma)$. Its full
 state $s\in\mathcal S$ is the state of every rigid body, joint and contact in the physics engine, and
 the transition function $P$ is the physics itself. We use
-$\gamma=0.99$ per action. $P$ is never formalized and the agent does not see $s$. It sees an observation $o_t$, the 12 features below, that the mod computes
+$\gamma=0.99$ per action. $P$ is never formalized, and the agent does not see $s$. It sees an observation $o_t$, the 12 features below, that the mod computes
 from part of $s$. Each section is therefore an episodic partially observable MDP (POMDP). A standard DQN would
 act on $o_t$ alone, treating the observation as if it were the state, which is only as good as $o_t$ is
 close to Markov. Our agent instead acts on a history of observations, $Q(o_{t-15},\dots,o_t,a)$, which
@@ -285,17 +284,16 @@ the future. Our first proposal, the pot's angular velocity and the hammer head p
 test, as a pot sliding left and a pot at rest look the same, and so do a pot on the first rock and one
 ten units higher. We therefore give the agent the pot's full rigid-body state and the hammer's
 state relative to the pot (Figure~\ref{fig:obs}). All features are scaled to roughly $[-1,1]$.
-Positions are scaled by the section's bounding box, velocities by 10 units/s, angular velocity by 360°/s, hammer
+Positions are scaled by the route's bounding box, velocities by 10 units/s, angular velocity by 360°/s, hammer
 offsets by the hammer's reach. The hammer's direction from the pot enters as $(\sin\theta,\cos\theta)$ so
 that 359° and 1° are close.
 
 The twelfth feature, the progress gap, is the distance between the best progress reached so
-far in the episode and the current progress, divided by the route length. It is there because one
+far in the episode and the current progress, divided by the longest section's length. It is there because one
 term of the reward (the new-best bonus, below) depends on the episode's history; without the gap the
 reward would not be a function of the observed state.
 
-Even with all twelve features the observation is not the full state of the game. There are still obfuscating factors such as the contact variables being binary, the effect of a mouse movement
-depending on where the hammer target already is, and momentum from a previous swing must be considered. This is why our agent has memory.
+Even with all twelve features the observation is not the full state of the game. Some information is still hidden. For example, the contact variables are only binary, the effect of a mouse movement depends on where the hammer target already is, and momentum from a previous swing can carry over. This is why our agent has memory.
 
 \begin{figure}[!htb]
 \centering
@@ -325,14 +323,14 @@ depending on where the hammer target already is, and momentum from a previous sw
 \toprule
 \# & feature & scaling \\
 \midrule
-1--2 & pot position $x, y$ & section box \\
+1--2 & pot position $x, y$ & route box \\
 3--4 & pot velocity $v_x, v_y$ & $\div 10$ \\
 5--6 & hammer direction $\sin\theta, \cos\theta$ & -- \\
 7 & hammer angular velocity $\omega$ & $\div 360$°/s \\
 8 & hammer touches terrain & 0/1 \\
 9 & pot touches terrain & 0/1 \\
 10--11 & hammer head $\Delta x_h, \Delta y_h$ & $\div$ reach \\
-12 & progress gap & $\div$ route length \\
+12 & progress gap & $\div$ section length \\
 \bottomrule
 \end{tabular}
 \end{minipage}
@@ -395,7 +393,7 @@ Right: decision timing. The agent decides every 0.16\,s of game time and sees th
 \label{fig:actions}
 \end{figure}
 
-A person moves the mouse continuously, however, a Q-network needs a small discrete action set. Each of our
+Human gameplay would move the mouse continuously. However, a Q-network needs a small discrete action set. Each of our
 actions is a target mouse offset from a fixed origin, at one of 8 angles and one of two
 radii (Figure~\ref{fig:actions}), so $|\mathcal A| = 16$. At the start of an action the agent sends the
 single relative mouse movement that takes the offset from its previous value to the new one, then
@@ -542,7 +540,7 @@ r_t = \underbrace{\gamma\,\Phi(s_{t+1}) - \Phi(s_t)}_{\text{potential-based shap
 \label{eq:reward}
 \end{equation}
 where $p$ is progress, $p^\star_t$ the best progress so far in the episode, $\beta = 0.2$,
-$R_{\text{goal}}=15$, $R_{\text{death}}=3$ and $c=0.001$ a small cost per step. The potential is
+$R_{\text{goal}}=15$, $R_{\text{death}}=3$ and $c=0.0001$ a small cost per step. The potential is
 \begin{equation}
 \Phi(s) = k\Big(p + \alpha\,\frac{\max(0,v_y)^2}{2g}\Big) + k_v\,\mathrm{clip}\big(v_\parallel, -10, 10\big),
 \end{equation}
@@ -551,8 +549,7 @@ local route direction. The second term credits upward speed as the height it wil
 launch is rewarded when it happens rather than when the pot lands; the third does the same for speed
 along the route.
 
-Shaping of the form $\gamma\Phi(s')-\Phi(s)$ leaves the optimal policy unchanged, and it cannot be farmed. Going back and forth over the same obstacle earns
-nothing, because the gains and losses telescope. Two of our terms deviate from that guarantee,
+Shaping of the form $\gamma\Phi(s')-\Phi(s)$ leaves the optimal policy unchanged, and it cannot be farmed. Going back and forth over the same obstacle earns nothing in the discounted return, because the gains and losses telescope. Two of our terms deviate from that guarantee,
 on purpose. (i) The \emph{new-best bonus} pays only the first time each unit of progress is reached in an
 episode; it depends on history, which is why the progress gap is part of the state. (ii) At a terminal state
 we set the potential to at least the goal's on success and to at most $\min(0,\Phi)$ on death, so that
@@ -560,7 +557,7 @@ reaching the goal never looks like a loss and dying never looks better than stay
 
 \section{Agents}
 
-We train and test three different models to identify which model best handles the core gameplay loop. All three are value-based Q-learning agents, with the first two being earlier versions. They are detailed to demonstrate our progression before arriving at the third, the Deep Transformer Q-Network, our current agent.
+The agent went through three iterations as we sought to identify which model best handles the core gameplay loop. All three are value-based Q-learning agents, with the first two being earlier versions. They are described to show our progression before arriving at the third, the Deep Transformer Q-Network, our current agent.
 
 \subsection{Deep Q-Network} We began with a deep Q-network that sees only the current
 observation: the pot's position, velocity and angular velocity, and the hammer head's position relative
@@ -569,8 +566,7 @@ to the pot. However, with only a deep Q-network, the agent was not able to make 
 \subsection{Deep Recurrent Q-Network} The next iteration gave the agent memory. A deep
 recurrent Q-network passes each observation through a recurrent layer (a
 GRU) that carries information from past observations forward, so the agent can use information that is
-not easily extracted from one frame. This version observed only the hammer (its angle, spin, offset and
-contacts), with quantities such as the pot's momentum being inferred from the sequence.
+not easily extracted from one frame. This version observed only the hammer's angle, spin and offset and the two contact flags, with quantities such as the pot's momentum being inferred from the sequence.
 
 \subsection{Deep Transformer Q-Network} Our current agent also remembers past observations,
 but through attention over a window of the last 16 observations rather than a recurrent layer. It again observes the pot's position and velocity directly (the 12 features of
@@ -580,7 +576,7 @@ The agent learns an action-value function $Q_\theta(\cdot,a)$ by Q-learning with
 approximation, from a replay buffer of 100{,}000 transitions, with $\varepsilon$-greedy exploration. Table~\ref{tab:hparams} lists the settings.
 
 \begin{table}[!htb]
-\caption{Agent settings, as set in \texttt{agent/config.py}}
+\caption{Agent settings (defaults from \texttt{agent/config.py} and \texttt{agent/train.py})}
 \label{tab:hparams}
 \centering\footnotesize
 \begin{tabular}{@{}ll@{\hspace{2.5em}}ll@{}}
@@ -592,14 +588,14 @@ Encoder & linear 128 + LayerNorm + ReLU & Replay buffer & 100{,}000 transitions 
 Context & 16 steps ($\approx$ 2.6\,s) & Batch & 32 windows of 16 steps \\
 Transformer & 2 blocks, $d=128$, 4 heads & Update every & 4 environment steps \\
 Feed-forward width & 256 (GELU) & Learning starts & 1000 steps \\
-Gating & GTrXL GRU gates & Optimiser & AdamW, lr $10^{-4}$, wd $10^{-4}$ \\
+Gating & GTrXL GRU gates & Optimizer & AdamW, lr $10^{-4}$, wd $10^{-4}$ \\
 Positions & learned embedding & Loss & Huber, grad.\ norm clip 1 \\
 Output & 16 Q-values & Target network & hard copy every 1000 updates \\
 Networks & 2 online + 2 target & Double Q & clipped (min of two) \\
 Parameters & 664{,}976 per network & Value rescaling & $h(x)$, $\epsilon=10^{-3}$ \\
  & & Exploration & $\varepsilon$: 1.0 $\to$ 0.05, exp.\ decay 20k steps \\
 \midrule
-\multicolumn{4}{@{}l}{Reward: $k=0.1$, $\beta=0.2$, $R_{\text{goal}}=15$, $R_{\text{death}}=3$, step cost 0.001; episodes cap at 1000 steps.} \\
+\multicolumn{4}{@{}l}{Reward: $k=0.1$, $\beta=0.2$, $R_{\text{goal}}=15$, $R_{\text{death}}=3$, step cost 0.0001; episodes cap at 3000 steps.} \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -652,9 +648,87 @@ by 0.25 (to at most 0.7) and decays back over 2000 steps. When the agent is trai
 sections in a row, it moves to the next section once it has succeeded in 85\% of the last 20 episodes;
 at that point $\varepsilon$ is reset to 1 and the model is saved.
 
-\section{Experiment/Training}
+\section{Training}
+
+\paragraph{Setup} All training runs on the real game, on a Windows PC, at the game's normal speed. Because the agent acts through the real mouse, the game
+window has to stay in focus for the whole run. If it loses focus, or the game is paused, the mod freezes the game and the learner waits, so a run can be paused and
+picked up again without corrupting an episode.
+
+\paragraph{Policy training} A single DTQN policy is trained over the whole
+route, launched with \texttt{python -m agent.train --env game --sections sections.json --episodes 2000}. Training
+starts on path1. Once the agent has reached the goal in 85\% of its last 20 episodes, training ends and the policy is saved.
+
+Every episode follows the same loop. The player is teleported to the current section's start. The agent waits until the pot comes to rest and then
+acts every 0.16\,s until it reaches the goal, dies, or uses up its 3000 steps. If the player dies,
+the learner first lets the game finish its own reset before teleporting the player back.
+
+\paragraph{Throughput} The bottleneck in our training is time. One action takes 0.16\,s of game time, so an hour
+of play gives at most about 22{,}500 transitions, fewer once resets and settling are counted. The
+replay buffer of 100{,}000 transitions therefore holds roughly the last four and a half hours of play.
 
 \section{Results}
 
-\section{Discussion and Limitations}
+Our final run trains one DTQN policy on a single merged section that joins path1 and path2 into one
+route of about 70 units, from the game's start to the end of path2 (Figure~\ref{fig:route}).
+The run lasted 137 episodes and 116{,}138 environment steps. Every number below comes from the
+training log; success rates are measured during training, with $\varepsilon$-greedy exploration
+still on. In all five plots, dots are single episodes and lines are 20-episode rolling means.
+
+\paragraph{Outcomes} As Figure~\ref{fig:outcomes} shows, for the first 90 episodes every episode ends
+in a death. The first episode to reach the step cap comes at episode 91, which means the agent has
+learned to stay alive for a whole episode. Deaths then fall steadily, the first success comes at
+episode 99, and by the end of the run 70\% of the last 20 episodes reach the goal, 30\% hit the step
+cap and none die. Over the whole run, 20 episodes succeed, 95 die and 22 reach the step cap.
+
+\par\medskip\noindent\begin{minipage}{\linewidth}
+\centering\makeatletter\def\@captype{figure}\makeatother
+\includegraphics[width=0.85\linewidth]{figures/results_outcomes.png}
+\caption{How the last 20 episodes ended on the merged path1+path2 section: reached the goal, died, or hit the step cap. 137 episodes in total: 20 successes, 95 deaths, 22 step caps.}
+\label{fig:outcomes}
+\end{minipage}\par\medskip
+
+\paragraph{Progress} The agent's best progress stays around 5--10 units of the 70-unit route for the
+first 90 episodes (Figure~\ref{fig:runprogress}). Its rolling mean then rises from about 10 to about 62
+units by episode 137, and the best single episode reaches 70.04 units, the full length of the route.
+
+\par\medskip\noindent\begin{minipage}{\linewidth}
+\centering\makeatletter\def\@captype{figure}\makeatother
+\includegraphics[width=0.85\linewidth]{figures/results_progress.png}
+\caption{Best progress along the route in each episode on the merged section. The dotted line is the route length; the best episode reaches 70.04 units.}
+\label{fig:runprogress}
+\end{minipage}\par\medskip
+
+\paragraph{Loss} The TD loss (Figure~\ref{fig:loss}) falls from about 0.25 to about 0.1 over the first
+35 episodes, drops sharply to about 0.01 around episode 35, and keeps shrinking to about 0.002 by the
+end.
+
+\par\medskip\noindent\begin{minipage}{\linewidth}
+\centering\makeatletter\def\@captype{figure}\makeatother
+\includegraphics[width=0.85\linewidth]{figures/results_loss.png}
+\caption{Mean TD loss per episode on the merged section.}
+\label{fig:loss}
+\end{minipage}\par\medskip
+
+\paragraph{Q-values} The two Q-value curves (Figure~\ref{fig:q}) start far apart. The maximum Q-value
+starts near $1.2$, an overestimate typical of an untrained network, while the chosen action's Q-value
+starts near $-0.9$. The maximum falls to about $-0.35$ by episode 50 while the chosen value rises, and
+the two meet at around $-0.4$ by episode 100, as the agent comes to take the actions it rates highest.
+Late in the run both drift down to about $-0.6$, which matches the longer, more negative episodes
+above. The Q-values are in the rescaled units of the value function $h$, so they are smaller than the
+returns.
+
+\par\medskip\noindent\begin{minipage}{\linewidth}
+\centering\makeatletter\def\@captype{figure}\makeatother
+\includegraphics[width=0.85\linewidth]{figures/results_q.png}
+\caption{Mean maximum Q-value and mean Q-value of the chosen action per episode on the merged section.}
+\label{fig:q}
+\end{minipage}\par\medskip
+
+\paragraph{Limitations of these results} We also trained on path3, but did not obtain a policy that
+makes reliable progress there, so these results cover only the first two sections of the route. Training also has practical limits. It must run on Windows, because the mouse calls use the Windows API, and it needs the game window in focus and no one using the mouse. Combined with a decision every 0.16\,s, this means the computer cannot be used for anything else while training runs. Lastly, the sections and the route used for the reward encode human knowledge of where to go.
+
+\section{Conclusion}
+
+We turned a physics game into a reinforcement-learning environment, and posed a hard climbing game as a partially observable Markov decision process that a value-based agent can learn. The largest lessons were in the modeling rather than the learning algorithm. An observation must include the pot's motion to be close to Markov, a reward must follow the route rather than height, and an agent can only learn as fast as the game gives it experience.
+
 \end{document}
