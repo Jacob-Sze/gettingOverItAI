@@ -1,22 +1,3 @@
-"""Train or evaluate the DTQN / DQN agent.
-
-Real game (Windows, game running with the mod):
-    python -m agent.train --env game --io-dir "<game folder>/agent_io"                     # path.txt, from point 0
-    python -m agent.train --env game --sections sections.json --section s01 --io-dir ...   # one section
-    python -m agent.train --env game --sections sections.json --io-dir ...                 # all sections consecutively
-
-Mock (any OS, no game):
-    python -m agent.train --env mock --section ledge1 --episodes 200
-    python -m agent.train --env mock --points mock
-    python -m agent.train --env mock --section ledge1 --agent dqn                          # feedforward baseline
-
-Run folders default to runs/<section> (--section), runs/<sections file name> (--sections),
-or runs/<points file name> (path.txt -> runs/path), with a _DTQN suffix when --agent DTQN is active.
-Pause: F8, Escape, or another window (the game freezes and no mouse input is sent).
-Stop: Ctrl+C once saves latest.pt and the replay buffer. Resume: --resume [path].
-Evaluate: --eval N [--policy random].
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -71,7 +52,6 @@ def _apply_overrides(cfg: EnvConfig, args) -> EnvConfig:
 
 
 def build_curriculum(args):
-    """Curriculum over a points file (or "mock" for the mock staircase), or None."""
     if not args.points:
         return None
     from .curriculum import Curriculum, CurriculumConfig, describe_points, load_points
@@ -94,7 +74,7 @@ def build_curriculum(args):
         print(f"Read {describe_points(pts)} from {args.points}", flush=True)
     cc = CurriculumConfig(mode=args.curriculum, stage_size=args.stage_size, threshold=args.advance_threshold,
                           window=args.advance_window, mix=args.mix)
-    for k in ("goal_radius", "goal_max_speed"):  # points.json may set them; the command line wins
+    for k in ("goal_radius", "goal_max_speed"):
         if opts.get(k) is not None:
             setattr(cc, k, float(opts[k]))
     if args.goal_radius is not None:
@@ -105,7 +85,6 @@ def build_curriculum(args):
 
 
 def build_section_curriculum(args):
-    """Consecutive curriculum over sections.json when --sections is given without --section."""
     if not args.sections or args.section:
         return None
     from .sections import SectionCurriculum
@@ -144,6 +123,28 @@ def _reset_agent_state(agent) -> None:
         agent.reset_hidden()
 
 
+def _load_saved_eval_config(args, ckpt_path: str) -> None:
+    cfg_path = os.path.join(os.path.dirname(os.path.abspath(ckpt_path)), "config.json")
+    if not os.path.exists(cfg_path):
+        return
+    with open(cfg_path) as f:
+        saved = json.load(f)
+    saved_args = saved.get("args", {})
+    if args.policy == "agent" and saved.get("agent"):
+        args.agent = saved["agent"]
+    for key in ("num_angles", "rnn_hidden", "rnn_layers", "seq_len", "burn_in"):
+        if getattr(args, key) is None and saved_args.get(key) is not None:
+            setattr(args, key, saved_args[key])
+    if args.obs_mode == "basic" and saved_args.get("obs_mode"):
+        args.obs_mode = saved_args["obs_mode"]
+    if args.action_mode == "offset" and saved_args.get("action_mode"):
+        args.action_mode = saved_args["action_mode"]
+    if not args.points and not args.section and not args.sections:
+        for key in ("points", "sections", "section", "section_names", "curriculum"):
+            if saved_args.get(key) is not None:
+                setattr(args, key, saved_args[key])
+
+
 def run_eval(env: GOIEnv, agent, episodes: int, policy: str, seed: int, csv_path: Optional[str] = None) -> dict:
     rng = np.random.default_rng(seed)
     rows = []
@@ -164,8 +165,7 @@ def run_eval(env: GOIEnv, agent, episodes: int, policy: str, seed: int, csv_path
         died.append(info["died"])
         prog.append(info["best_progress"])
         lengths.append(n)
-        rows.append([ep, "Success" if info["success"] else "Died" if info["died"] else "Step cap",
-                     n, round(prog[-1], 4), round(ret, 4)])
+        rows.append([ep, episode_outcome(info, True), n, round(prog[-1], 4), round(ret, 4)])
         print(f"eval ep {ep}: success {int(info['success'])}, died {int(info['died'])}, steps {n}, best progress {prog[-1]:.2f}, "
               f"height gained {gains[-1]:.2f}, return {ret:.2f}")
     out = {"policy": policy, "episodes": episodes, "section": env.section.name if env.section else None,
@@ -190,8 +190,6 @@ OUTCOMES = ("Success", "Died", "Stalled", "Step cap")
 
 
 def episode_outcome(info: dict, ended: bool) -> str:
-    """Success (reached the goal), Died (the water), Stalled (opt-in limit), Step cap, or Stopped (the
-    run's step budget ran out mid-episode)."""
     if info["success"]:
         return "Success"
     if info["died"]:
@@ -202,8 +200,6 @@ def episode_outcome(info: dict, ended: bool) -> str:
 
 
 def past_outcomes(run_dir: str) -> dict:
-    """{outcome: episode number of its first occurrence} for the episodes already logged in this run
-    folder (for --resume)."""
     first: dict = {}
     path = os.path.join(run_dir, "episodes.csv")
     if os.path.exists(path):
@@ -219,8 +215,6 @@ RUN_FILES = ("episodes.csv", "transitions.csv", "latest.pt", "latest_buffer.npz"
 
 
 def archive_old_run(run_dir: str) -> Optional[str]:
-    """A fresh start (no --resume) never mixes with an earlier run: if the folder already holds one,
-    rename it to <run_dir>_old_<timestamp> and return that name."""
     if not any(os.path.exists(os.path.join(run_dir, f)) for f in RUN_FILES):
         return None
     new = f"{run_dir.rstrip('/' + os.sep)}_old_{time.strftime('%Y%m%d-%H%M%S')}"
@@ -231,7 +225,6 @@ def archive_old_run(run_dir: str) -> Optional[str]:
 
 
 def outcome_summary(counts: dict, first: dict, episodes: int) -> str:
-    """The end-of-run totals: how many of each outcome this run, and when each first happened."""
     lines = [f"Run finished: {episodes} episode{'s' if episodes != 1 else ''} this run"]
     for name in OUTCOMES:
         if name == "Stalled" and not counts.get(name) and name not in first:
@@ -241,14 +234,14 @@ def outcome_summary(counts: dict, first: dict, episodes: int) -> str:
     return "\n".join(lines)
 
 
-def train(env: GOIEnv, agent: DTQNAgent, args, extra: dict, cur=None, sec_cur=None) -> None:
+def train(env: GOIEnv, agent, args, extra: dict, cur=None, sec_cur=None) -> None:
     log = RunLogger(args.run_dir, log_transitions=not args.no_transitions)
     episode = extra.get("episode", 0)
     t0 = time.time()
     target_steps = agent.steps + args.steps if args.steps else float("inf")
     target_episodes = episode + args.episodes if args.episodes else None
-    first_at = past_outcomes(args.run_dir)  # first-occurrence episodes carry over a resume
-    counts = {k: 0 for k in OUTCOMES}  # this run only
+    first_at = past_outcomes(args.run_dir)
+    counts = {k: 0 for k in OUTCOMES}
     episodes_run = 0
     best_eval = -1e9
     best_train = extra.get("best_train", -1e9)
@@ -398,14 +391,12 @@ def train(env: GOIEnv, agent: DTQNAgent, args, extra: dict, cur=None, sec_cur=No
                     best_train = ep_score
                     agent.save(os.path.join(args.run_dir, "best.pt"), checkpoint_extra())
             episode += 1
-            # Keep the best greedy policy too (only cheap on the mock; on the game it costs real time).
             if args.env == "mock" and cur is None and sec_cur is None and args.eval_every and episode % args.eval_every == 0:
                 h = np.mean([_greedy_score(env, agent) for _ in range(5)])
                 if h > best_eval:
                     best_eval = h
                     agent.save(os.path.join(args.run_dir, "best.pt"), {"episode": episode, "eval_height": h})
     except KeyboardInterrupt:
-        # Close the aborted episode in the sequence buffer so a resumed run never stitches episodes together.
         if is_recurrent and len(agent.buffer) > 0:
             agent.buffer.ep_ends[(agent.buffer.idx - 1) % agent.buffer.capacity] = 1.0
             agent.reset_hidden()
@@ -420,8 +411,7 @@ def train(env: GOIEnv, agent: DTQNAgent, args, extra: dict, cur=None, sec_cur=No
               "buffered transitions") + f". Resume with --resume --run-dir {args.run_dir}")
 
 
-def _greedy_score(env: GOIEnv, agent: DTQNAgent) -> float:
-    """Success counts most, then fewer steps; without a section, height gained."""
+def _greedy_score(env: GOIEnv, agent) -> float:
     obs = env.reset()
     _reset_agent_state(agent)
     start, n = env.frame.pot_y, 0
@@ -451,7 +441,7 @@ def main(argv=None) -> None:
     ap.add_argument("--curriculum", choices=["none", "forward"], default="none",
                     help="with --points: none (default) = every episode starts at point 0 and aims for the final "
                          "point; forward = the goal starts a few points out and moves toward the final point as it succeeds")
-    ap.add_argument("--from-start", action="store_true", help=argparse.SUPPRESS)  # same as the default, kept so old commands work
+    ap.add_argument("--from-start", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--stage-size", type=int, default=5, help="forward curriculum: points added per stage")
     ap.add_argument("--advance-threshold", type=float, default=0.85, help="success rate needed to advance a stage/section")
     ap.add_argument("--advance-window", type=int, default=20, help="...measured over this many episodes of the stage/section")
@@ -499,19 +489,16 @@ def main(argv=None) -> None:
     ap.add_argument("--eval", type=int, default=0, help="run N evaluation episodes instead of training")
     ap.add_argument("--policy", choices=["agent", "dqn", "DTQN", "random"], default="agent")
     ap.add_argument("--seed", type=int, default=0)
-    # DQN / DTQN knobs worth sweeping
     ap.add_argument("--lr", type=float, default=None)
     ap.add_argument("--batch-size", type=int, default=None)
     ap.add_argument("--train-every", type=int, default=None)
     ap.add_argument("--eps-decay-steps", type=int, default=None)
     ap.add_argument("--learning-starts", type=int, default=None)
     ap.add_argument("--no-double", action="store_true")
-    # DTQN-specific knobs
     ap.add_argument("--rnn-hidden", type=int, default=None, help="DTQN GRU hidden size (default 128)")
     ap.add_argument("--rnn-layers", type=int, default=None, help="DTQN number of GRU layers (default 1)")
     ap.add_argument("--seq-len", type=int, default=None, help="DTQN BPTT sequence length (default 16)")
     ap.add_argument("--burn-in", type=int, default=None, help="DTQN burn-in steps per sequence (default 4)")
-    # stagnation-based epsilon bump
     ap.add_argument("--stagnant-episodes", type=int, default=15,
                     help="bump epsilon after this many episodes without success or progress gain (0 = off)")
     ap.add_argument("--stagnant-min-gain", type=float, default=0.25,
@@ -520,28 +507,50 @@ def main(argv=None) -> None:
     ap.add_argument("--eps-bump-max", type=float, default=0.7, help="cap for stagnation-bumped epsilon")
     ap.add_argument("--eps-bump-decay", type=int, default=2_000, help="env steps to decay the epsilon boost back to 0")
     args = ap.parse_args(argv)
+
+    if args.policy in ("dqn", "DTQN"):
+        args.agent = args.policy
     if args.episodes is None and args.steps is None:
         args.episodes = 200
     if args.from_start and args.points is None and not args.section and not args.sections and args.env == "mock":
         args.points = "mock"
-    if args.points is None and not args.section and not args.sections and args.env == "game" and os.path.exists("path.txt"):
+
+    explicit_eval_ckpt = bool(args.eval and args.resume and args.resume != "auto")
+    if not explicit_eval_ckpt and args.points is None and not args.section and not args.sections and args.env == "game" and os.path.exists("path.txt"):
         args.points = "path.txt"
         print("Using path.txt from the current folder (pass --section or --sections to train sections instead).")
-    if args.points and (args.section or args.sections):
-        raise SystemExit("Use either --points (one model for the whole route) or --section/--sections, not both.")
+
     if args.run_dir is None:
-        if args.section:
+        if explicit_eval_ckpt:
+            args.run_dir = os.path.dirname(os.path.abspath(args.resume))
+        elif args.section:
             name = args.section
         elif args.sections:
             name = os.path.splitext(os.path.basename(args.sections))[0]
-        elif args.points:  # named after the points file: path.txt -> runs/path
+        elif args.points:
             name = os.path.splitext(os.path.basename(args.points))[0]
             name += "" if args.curriculum == "none" else "_forward"
         else:
             name = "default"
-        if args.agent == "DTQN":
-            name += "_DTQN"
-        args.run_dir = os.path.join("runs", name)
+        if args.run_dir is None:
+            if args.agent == "DTQN":
+                name += "_DTQN"
+            args.run_dir = os.path.join("runs", name)
+
+    eval_policy = args.agent if args.policy == "agent" else args.policy
+    if args.eval and eval_policy != "random" and not args.resume:
+        args.resume = "auto"
+    if args.resume == "auto":
+        args.resume = os.path.join(args.run_dir, "latest.pt")
+        if args.eval and not os.path.exists(args.resume):
+            raise SystemExit(f"No trained model at {args.resume}. Train first, or pass --resume path\\to\\model.pt "
+                             f"(or --run-dir for the run folder).")
+    if args.eval and args.resume:
+        _load_saved_eval_config(args, args.resume)
+        eval_policy = args.agent if args.policy == "agent" else args.policy
+
+    if args.points and (args.section or args.sections):
+        raise SystemExit("Use either --points (one model for the whole route) or --section/--sections, not both.")
 
     if not args.resume and not args.eval:
         old = archive_old_run(args.run_dir)
@@ -585,14 +594,6 @@ def main(argv=None) -> None:
         DTQNAgent(env.obs_dim, env.num_actions, dcfg)
     )
     extra = {}
-    eval_policy = args.agent if args.policy == "agent" else args.policy
-    if args.eval and eval_policy != "random" and not args.resume:
-        args.resume = "auto"  # evaluating a fresh random network is never what you want
-    if args.resume == "auto":
-        args.resume = os.path.join(args.run_dir, "latest.pt")
-        if args.eval and not os.path.exists(args.resume):
-            raise SystemExit(f"No trained model at {args.resume}. Train first, or pass --resume path\\to\\model.pt "
-                             f"(or --run-dir for the run folder).")
     if args.resume:
         extra = agent.load(args.resume, with_buffer=not args.no_save_buffer and not args.eval)
         if cur is not None and "curriculum" in extra:

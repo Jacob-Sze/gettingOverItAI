@@ -71,10 +71,10 @@ class EnvConfig:
     death_below_start: Optional[float] = None
     death_behind_start: Optional[float] = None
     death_settle_s: float = 1.0  # after a real death, let the game's own reset finish this long before ours
-    step_penalty: float = .001  # optional time cost per step
+    step_penalty: float = .0001  # optional time cost per step
 
     # --- episodes ---
-    max_steps: int = 1000  # ~3 min of game time
+    max_steps: int = 3000  # ~3 min of game time
     stall_steps: Optional[int] = None  # opt in: truncate after this many steps with no new best progress
     stall_min_gain: float = 0.1  # progress gain (world units) that counts as "new best" for the stall check
     reset_slot: str = "default"  # slot used when there is no section

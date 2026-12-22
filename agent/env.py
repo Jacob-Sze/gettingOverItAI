@@ -76,7 +76,7 @@ class GOIEnv:
 
     @property
     def obs_dim(self) -> int:
-        return self.cfg.obs_dim
+        return self.cfg.obs_dim+1
 
     def _reset_spec(self) -> ResetSpec:
         c, j = self.cfg, self.cfg.start_jitter
