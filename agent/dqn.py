@@ -1,19 +1,3 @@
-"""Clipped Double-DTQN (Esslinger et al. 2022; Parisotto et al. 2020; Fujimoto et al. 2018; Kapturowski et al. 2019).
-
-CS 530 links:
-- Twin causal Transformer networks Q_1(o_{<=t}, a) and Q_2(o_{<=t}, a) handle partial
-  observability (POMDPs) over a sliding observation context while curbing max-bias
-  overestimation via min(Q_1', Q_2').
-- Pre-LayerNorm Transformer blocks with GTrXL GRU-style gating (initialized near identity)
-  stabilize Transformer Q-learning without recurrent hidden-state drift.
-- Intermediate Q-value training across all positions in each sampled window provides dense
-  TD supervision for both short episode-start contexts and full-length sliding windows.
-- Invertible value rescaling h(x) = sign(x)(sqrt(|x| + 1) - 1) + eps * x compresses TD
-  targets without distorting argmax action selection.
-- Hard target updates keyed on gradient updates (rather than fast Polyak tracking) break
-  the moving-target bootstrapping feedback loop.
-"""
-
 from __future__ import annotations
 
 from collections import deque
@@ -50,11 +34,6 @@ def _sinusoidal_positions(max_len: int, d_model: int) -> torch.Tensor:
 
 
 class GRUGate(nn.Module):
-    """GTrXL GRU-style gating layer (Parisotto et al. 2020; Esslinger et al. 2022).
-
-    Positive bias_init makes z ~ 0 at initialization so the gate starts near identity.
-    """
-
     def __init__(self, d_model: int, bias_init: float = 2.0):
         super().__init__()
         self.w_r = nn.Linear(d_model, d_model, bias=False)
@@ -73,8 +52,6 @@ class GRUGate(nn.Module):
 
 
 class CausalSelfAttention(nn.Module):
-    """Multi-head causal self-attention using PyTorch scaled_dot_product_attention."""
-
     def __init__(self, d_model: int, num_heads: int, dropout: float = 0.0):
         super().__init__()
         if d_model % num_heads != 0:
@@ -89,7 +66,7 @@ class CausalSelfAttention(nn.Module):
         B, T, D = x.shape
         qkv = self.qkv(x).view(B, T, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
-        q = q.transpose(1, 2)  # (B, H, T, Dh)
+        q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
         out = F.scaled_dot_product_attention(
@@ -104,8 +81,6 @@ class CausalSelfAttention(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    """Pre-LN causal Transformer block with GTrXL GRU gating or standard residuals."""
-
     def __init__(
         self,
         d_model: int,
@@ -144,11 +119,6 @@ class TransformerBlock(nn.Module):
 
 
 class TransformerQNetwork(nn.Module):
-    """MLP encoder (with LayerNorm) + positional encoding -> Causal Transformer -> linear Q-head.
-
-    Expects (B, T, obs_dim) with T <= context_len and returns q_values of shape (B, T, num_actions).
-    """
-
     def __init__(
         self,
         obs_dim: int,
@@ -222,16 +192,14 @@ class TransformerQNetwork(nn.Module):
 
 
 class SequenceReplayBuffer:
-    """Fixed-size circular buffer that samples contiguous observation chunks for DTQN."""
-
     def __init__(self, obs_dim: int, capacity: int, seed: int = 0):
         self.capacity = capacity
         self.obs = np.zeros((capacity, obs_dim), dtype=np.float32)
         self.next_obs = np.zeros((capacity, obs_dim), dtype=np.float32)
         self.actions = np.zeros(capacity, dtype=np.int64)
         self.rewards = np.zeros(capacity, dtype=np.float32)
-        self.dones = np.zeros(capacity, dtype=np.float32)    # 1 = no bootstrap
-        self.ep_ends = np.zeros(capacity, dtype=np.float32)  # 1 = terminated OR truncated
+        self.dones = np.zeros(capacity, dtype=np.float32)
+        self.ep_ends = np.zeros(capacity, dtype=np.float32)
         self.idx = 0
         self.size = 0
         self.rng = np.random.default_rng(seed)
@@ -257,22 +225,17 @@ class SequenceReplayBuffer:
         self.size = min(self.size + 1, self.capacity)
 
     def sample(self, batch_size: int, context_len: int):
-        """Return (obs_seq, actions, rewards, dones, mask, is_ep_start).
-
-        obs_seq has shape (B, T+1, obs_dim) so cur_obs = obs_seq[:, :-1] and
-        next_obs = obs_seq[:, 1:] provide exact aligned context windows of length <= T.
-        """
         oldest = self.idx if self.size == self.capacity else 0
         max_start = self.size - context_len + 1
         starts = self.rng.integers(0, max_start, size=batch_size)
         ix = (oldest + starts[:, None] + np.arange(context_len)[None, :]) % self.capacity
 
-        o = self.obs[ix]            # (B, T, obs_dim)
-        a = self.actions[ix]        # (B, T)
-        r = self.rewards[ix]        # (B, T)
-        o2 = self.next_obs[ix]      # (B, T, obs_dim)
-        d = self.dones[ix]          # (B, T)
-        ep_ends = self.ep_ends[ix]  # (B, T)
+        o = self.obs[ix]
+        a = self.actions[ix]
+        r = self.rewards[ix]
+        o2 = self.next_obs[ix]
+        d = self.dones[ix]
+        ep_ends = self.ep_ends[ix]
 
         mask = np.ones((batch_size, context_len), dtype=np.float32)
         if context_len > 1:
@@ -329,7 +292,6 @@ class DTQNAgent:
         self.num_actions = num_actions
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-        # Transformer hyperparameters (falls back cleanly to existing DRQNConfig field names)
         self.d_model = int(getattr(cfg, "d_model", getattr(cfg, "rnn_hidden", 128)))
         self.num_heads = int(getattr(cfg, "num_heads", 4))
         self.num_layers = int(getattr(cfg, "num_layers", getattr(cfg, "transformer_layers", 2)))
@@ -338,7 +300,6 @@ class DTQNAgent:
         self.dropout = float(getattr(cfg, "dropout", 0.0))
         self.gate = str(getattr(cfg, "transformer_gate", "gru"))
         self.pos_enc = str(getattr(cfg, "pos_enc", "learned"))
-        # Optional loss masking of early truncated steps on mid-episode chunks (0 = full DTQN intermediate loss)
         self.burn_in = int(getattr(cfg, "burn_in", 0))
 
         self.tau = float(getattr(cfg, "tau", 0.0))
@@ -370,10 +331,8 @@ class DTQNAgent:
         return self.epsilon()
 
     def reset_context(self) -> None:
-        """Clear the sliding observation window at the start of every episode."""
         self._context.clear()
 
-    # Alias for drop-in compatibility with DRQN training/eval loops
     reset_hidden = reset_context
 
     def _make_net(self, obs_dim: int) -> TransformerQNetwork:
@@ -434,7 +393,6 @@ class DTQNAgent:
             for p, pt in zip(self.q2.parameters(), self.q2_target.parameters()):
                 pt.lerp_(p, self.tau)
 
-    # --- acting ---
     @torch.no_grad()
     def q_values(self, obs: np.ndarray, update_context: bool = False) -> np.ndarray:
         self._sync_obs_dim(obs)
@@ -446,7 +404,7 @@ class DTQNAgent:
             prefix = list(self._context)[-(self.context_len - 1) :] if self.context_len > 1 else []
             window = np.stack(prefix + [obs_arr], axis=0)
 
-        x = torch.as_tensor(window, dtype=torch.float32, device=self.device).unsqueeze(0)  # (1, L, obs_dim)
+        x = torch.as_tensor(window, dtype=torch.float32, device=self.device).unsqueeze(0)
         if self.obs_clip > 0.0:
             x = x.clamp(-self.obs_clip, self.obs_clip)
 
@@ -469,7 +427,6 @@ class DTQNAgent:
 
     def act(self, obs: np.ndarray, greedy: bool = False) -> int:
         eps = 0.0 if greedy else self.epsilon()
-        # Always append the observation to the context window, even on exploratory actions
         q = self.q_values(obs, update_context=True)
         self.last_q = q
         if self.rng.random() < eps:
@@ -485,7 +442,6 @@ class DTQNAgent:
         terminated: bool,
         truncated: bool = False,
     ) -> Optional[float]:
-        """Store a transition, reset context on episode end, and maybe train."""
         self._sync_obs_dim(obs)
         self.buffer.add(
             obs,
@@ -512,14 +468,14 @@ class DTQNAgent:
         c = self.cfg
         obs_seq, a, r, d, mask, is_ep_start = self.buffer.sample(c.batch_size, self.context_len)
         dev = self.device
-        obs_seq = torch.as_tensor(obs_seq, device=dev)          # (B, T+1, obs_dim)
+        obs_seq = torch.as_tensor(obs_seq, device=dev)
         if self.obs_clip > 0.0:
             obs_seq = obs_seq.clamp(-self.obs_clip, self.obs_clip)
-        a = torch.as_tensor(a, device=dev)                      # (B, T)
-        r = torch.as_tensor(r, device=dev)                      # (B, T)
-        d = torch.as_tensor(d, device=dev)                      # (B, T)
-        mask = torch.as_tensor(mask, device=dev)                # (B, T)
-        is_ep_start = torch.as_tensor(is_ep_start, device=dev)  # (B,)
+        a = torch.as_tensor(a, device=dev)
+        r = torch.as_tensor(r, device=dev)
+        d = torch.as_tensor(d, device=dev)
+        mask = torch.as_tensor(mask, device=dev)
+        is_ep_start = torch.as_tensor(is_ep_start, device=dev)
 
         K = self.burn_in
         if 0 < K < self.context_len:
@@ -527,11 +483,11 @@ class DTQNAgent:
             mask = mask.clone()
             mask[:, :K] = torch.where(burn_rows, torch.zeros_like(mask[:, :K]), mask[:, :K])
 
-        cur_obs = obs_seq[:, :-1]   # (B, T, obs_dim)
-        next_obs = obs_seq[:, 1:]   # (B, T, obs_dim)
+        cur_obs = obs_seq[:, :-1]
+        next_obs = obs_seq[:, 1:]
 
-        q1_cur = self.q1(cur_obs)   # (B, T, A)
-        q2_cur = self.q2(cur_obs)   # (B, T, A)
+        q1_cur = self.q1(cur_obs)
+        q2_cur = self.q2(cur_obs)
 
         a_idx = a.unsqueeze(2)
         q1_sa = q1_cur.gather(2, a_idx).squeeze(2)
@@ -542,7 +498,6 @@ class DTQNAgent:
             q1_t_cur, q1_t_shift = self.q1_target(both_obs).chunk(2, dim=0)
             q2_t_cur, q2_t_shift = self.q2_target(both_obs).chunk(2, dim=0)
 
-            # Steps 0..T-2 keep o_0 in context via *_cur[:, 1:]; step T-1 slides to [o_1..o_T].
             q1_t_next = torch.cat([q1_t_cur[:, 1:], q1_t_shift[:, -1:]], dim=1)
             q2_t_next = torch.cat([q2_t_cur[:, 1:], q2_t_shift[:, -1:]], dim=1)
             q_t_min = torch.minimum(q1_t_next, q2_t_next)
@@ -581,7 +536,6 @@ class DTQNAgent:
             self.q2_target.load_state_dict(self.q2.state_dict())
         return float(loss.item())
 
-    # --- checkpoints ---
     def save(self, path: str, extra: Optional[dict] = None, with_buffer: bool = False) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         if with_buffer:

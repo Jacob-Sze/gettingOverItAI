@@ -1,29 +1,3 @@
-"""Reward for one macro-action step.
-
-    r = gamma * Phi(s') - Phi(s)     physics-aware potential-based shaping
-      + new_max_bonus * (progress beyond the best so far this episode)
-      + success_bonus                reached the goal (section mode)
-      + hammer_contact_bonus         new hammer contact that generates route-aligned impulse
-      - death_penalty                real death (episode ends)
-      - fall_penalty                 optional, off by default
-      - impact_penalty               optional, off by default (hard-landing speed)
-      - step_penalty                 optional, off by default
-
-Progress is the arc length along the route (start -> waypoints -> goal), or pot height without a
-section. Phi(s) augments progress with upward ballistic energy (equivalent height from vy > 0) and
-clamped velocity along the local route tangent so launches receive immediate credit while mid-air
-coasting nets zero extra reward.
-
-The potential of the next state is at least the goal's at success and never exceeds 0 or the
-current potential at death, so reaching the goal is not a drop and dying never beats staying alive.
-A death step pays no new-best or hammer bonus. Potential-based shaping (Ng, Harada & Russell 1999)
-leaves the optimal policy unchanged and nets nothing for oscillating in place.
-
-A fall is an airborne phase that lands at least fall_threshold below its highest point.
-fall_penalty is charged only if the landing is no further along the route than that point, so
-going over an obstacle and dropping down its far side is never penalized.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -34,7 +8,7 @@ import numpy as np
 from .config import EnvConfig
 from .protocol import Frame
 
-PROGRESS_EPS = 0.05  # landing must be this much further along the route to count as forward
+PROGRESS_EPS = 0.05
 
 
 @dataclass
@@ -42,24 +16,24 @@ class RewardInfo:
     reward: float
     shaping: float
     max_bonus: float
-    falls: int  # big drops that landed during this step
-    falls_penalized: int  # of those, the ones with no forward route progress
+    falls: int
+    falls_penalized: int
     success: bool
     died: bool
     progress: float
     best_progress: float
     best_height: float
-    off_route: float  # distance from the route (0 in height mode); logged only, never ends an episode
+    off_route: float
     hammer_bonus: float = 0.0
-    hammer_work: float = 0.0  # positive route-aligned delta-v generated while hammer was grounded
-    impact_speed: float = 0.0  # accumulated downward landing speed above impact_threshold
+    hammer_work: float = 0.0
+    impact_speed: float = 0.0
 
 
 class RewardShaper:
     def __init__(self, cfg: EnvConfig, section=None):
         self.cfg = cfg
         self.section = section
-        self.best: Optional[float] = None  # best progress
+        self.best: Optional[float] = None
         self.best_height: Optional[float] = None
         self.y0 = 0.0
         self.p0 = (0.0, 0.0)
@@ -67,15 +41,13 @@ class RewardShaper:
         self.progress = 0.0
         self._prev_phi = 0.0
 
-        # Per-frame physics state
         self._last_frame: Optional[Frame] = None
         self._prev_pos: Optional[Tuple[float, float]] = None
         self._pot_vx = 0.0
         self._pot_vy = 0.0
         self._prev_v_par = 0.0
 
-        # Fall, impact, and hammer-impulse tracking
-        self._peak: Optional[Tuple[float, float]] = None  # (height, progress) at top of airborne phase
+        self._peak: Optional[Tuple[float, float]] = None
         self._was_supported = True
         self._falls = 0
         self._falls_penalized = 0
@@ -84,7 +56,6 @@ class RewardShaper:
         self._new_hammer_contact = False
         self._hammer_work = 0.0
 
-    # --- physics config helpers (safe defaults if fields are not yet in EnvConfig) ---
     @property
     def _gravity(self) -> float:
         return float(getattr(self.cfg, "gravity", 9.81))
@@ -105,18 +76,15 @@ class RewardShaper:
     def _vel_clip(self) -> float:
         return float(getattr(self.cfg, "vel_clip", 10.0))
 
-    # --- progress, kinematics, and potential ---
     def measure(self, fr: Frame, update_hint: bool = True) -> Tuple[float, float]:
-        """(progress, distance from route) for a frame."""
         if self.section is None:
             return fr.pot_y, 0.0
         s, seg, d = self.section.route.project((fr.pot_x, fr.pot_y), hint=self.seg)
         if update_hint:
             self.seg = seg
-        return s + self.section.progress_offset, d  # offset: curriculum episodes measure along the whole route
+        return s + self.section.progress_offset, d
 
     def _route_tangent(self) -> Tuple[float, float]:
-        """Unit tangent along the current route segment (straight up in height mode)."""
         if self.section is None or len(self.section.route.seg_len) == 0:
             return (0.0, 1.0)
         route = self.section.route
@@ -130,7 +98,6 @@ class RewardShaper:
         return self._pot_vx * tx + self._pot_vy * ty
 
     def _update_kinematics(self, fr: Frame) -> float:
-        """Update pot velocity from frame data; returns previous vertical velocity for impact checks."""
         if fr is self._last_frame:
             return self._pot_vy
         prev_vy = self._pot_vy
@@ -161,7 +128,6 @@ class RewardShaper:
         return k * (x + e_height) + vel_term
 
     def _terminal_phi(self, prog: float, success: bool, died: bool) -> float:
-        """Potential of the next state: at least the goal's at success, never above 0 or current at death."""
         cur = self.phi(prog)
         if self.section is None:
             return min(0.0, cur) if died else cur
@@ -199,7 +165,6 @@ class RewardShaper:
         self._new_hammer_contact = False
         self._hammer_work = 0.0
 
-    # --- death: fell out of the section ---
     def _limit(self, name: str) -> Optional[float]:
         v = getattr(self.section, name, None) if self.section is not None else None
         return v if v is not None else getattr(self.cfg, name)
@@ -210,7 +175,6 @@ class RewardShaper:
             return True
         behind = self._limit("death_behind_start")
         if behind is not None and self.section is not None:
-            # measured from the actual (jittered) start, along the route's first direction
             route = self.section.route
             (ax, ay), (bx, by) = route.points[0], route.points[1]
             L = max(route.seg_len[0], 1e-6)
@@ -219,11 +183,10 @@ class RewardShaper:
                 return True
         return False
 
-    # --- per frame: fall, impact, and productive hammer-contact detection ---
     @staticmethod
     def supported(fr: Frame) -> bool:
         if fr.pot_contact == -1 and fr.hammer_contact == -1:
-            return fr.pot_vy > -1.0  # no contact info: treat "not falling fast" as supported
+            return fr.pot_vy > -1.0
         return fr.pot_contact == 1 or fr.hammer_contact == 1
 
     def _update_hammer_contact(self, fr: Frame) -> None:
@@ -241,7 +204,6 @@ class RewardShaper:
         self._prev_v_par = v_par
 
     def track(self, fr: Frame) -> None:
-        """Call on every game frame. Records falls, impacts, and productive hammer impulse."""
         assert self.best_height is not None, "call reset() first"
         self._update_hammer_contact(fr)
         prog, _ = self.measure(fr)
@@ -273,16 +235,13 @@ class RewardShaper:
             return 0.0
         return float(np.clip((self.best - self.progress) / max(scale, 1e-6), 0.0, 1.0))
 
-    # --- one macro-action ---
     def step(self, fr: Frame, success: bool = False, died: bool = False) -> RewardInfo:
         c = self.cfg
         assert self.best is not None and self.best_height is not None, "call reset() first"
 
-        # Measure first so self.seg is current for route-tangent velocity
         prog, dist = self.measure(fr)
         self.progress = prog
 
-        # Only update per-frame physics if step() received a frame not already seen by track()
         if fr is not self._last_frame:
             self._update_hammer_contact(fr)
             self._update_kinematics(fr)

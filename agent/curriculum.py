@@ -1,21 +1,3 @@
-"""One model for the whole route, from an ordered list of points.
-
-path.txt (default; one point per line, read leniently), or points.json:
-    {"points": [[x, y], ...], "goal_radius": 2.0, "goal_max_speed": null}
-(goal_max_speed is optional: by default the pot only has to reach the goal circle, at any speed.)
-The points are in route order, start first and final goal last. They are the route's waypoints for
-the progress reward, measured as arc length from point 0 so the potential Phi = k * progress
-depends only on the state.
-
-Default (mode "none"): every episode starts at point 0 and aims for the final point.
-
-Optional forward curriculum (mode "forward"): stage 0 starts at the first `stage_size` points and
-aims `stage_size` points ahead; each stage moves the goal further along the route until it is the
-final point. With probability `mix` an episode starts from an earlier stage's points (to limit
-forgetting); only episodes from the newest stage count toward advancing, and the stage advances
-when the last `window` of them succeeded at least `threshold` of the time.
-"""
-
 from __future__ import annotations
 
 import json
@@ -36,33 +18,28 @@ MODES = ("none", "forward")
 
 _NUM = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
 _PAIR = re.compile(r"[\(\[]\s*(" + _NUM + r")\s*[,;\s]\s*(" + _NUM + r")\s*[\)\]]")
-_LABEL = re.compile(r"^\s*[A-Za-z_]*\s*\d+\s*[:.)\]=-]\s+")  # "12:", "p3)", "7. " before the numbers
+_LABEL = re.compile(r"^\s*[A-Za-z_]*\s*\d+\s*[:.)\]=-]\s+")
 
 
 def _parse_line(line: str):
-    """Points on one line of a text file: [] for a blank or comment line, None for a text line with
-    no numbers (a header), else [(x, y), ...]."""
-    line = line.replace("\u2212", "-").replace("\u2013", "-")  # unicode minus / en dash
+    line = line.replace("\u2212", "-").replace("\u2013", "-")
     line = re.split(r"#|//", line, maxsplit=1)[0].strip()
     if not line:
         return []
     if not re.search(r"\d", line):
-        return None  # a header like "x, y"
+        return None
     pairs = _PAIR.findall(line)
     if len(pairs) >= 1 and not re.sub(_PAIR, "", line).strip(" ,;\t"):
-        return [(float(a), float(b)) for a, b in pairs]  # "(x, y)" or "(x, y) (x, y)" or "[x, y]"
+        return [(float(a), float(b)) for a, b in pairs]
     nums = re.findall(_NUM, line)
     if len(nums) > 2:
-        nums = re.findall(_NUM, _LABEL.sub("", line, count=1))  # drop an index label like "12:"
+        nums = re.findall(_NUM, _LABEL.sub("", line, count=1))
     if len(nums) != 2:
         raise ValueError(f"expected two numbers (x and y) but found {len(nums)}")
     return [(float(nums[0]), float(nums[1]))]
 
 
 def parse_points_text(text: str, name: str = "points") -> List[Point]:
-    """Lenient parser for a text file of points, one per line. Accepts `x, y`, `x y`, `x;y`, tab
-    separated, `(x, y)`, `[x, y]`, `x=1.5 y=2`, trailing commas, `#` or `//` comments, blank lines,
-    one header line, and also a whole JSON list like [[x, y], ...]."""
     text = text.lstrip("\ufeff")
     t = text.strip()
     if t[:1] in "[{" and t:
@@ -72,7 +49,7 @@ def parse_points_text(text: str, name: str = "points") -> List[Point]:
                 data = data["points"]
             return [(float(p[0]), float(p[1])) for p in data]
         except (ValueError, KeyError, TypeError, IndexError):
-            pass  # not JSON after all (e.g. one "[x, y]" per line): read it line by line
+            pass
     pts: List[Point] = []
     for no, raw in enumerate(text.splitlines(), 1):
         try:
@@ -88,8 +65,6 @@ def parse_points_text(text: str, name: str = "points") -> List[Point]:
 
 
 def load_points(path: str) -> Tuple[List[Point], dict]:
-    """(points, options). .json: {"points": [...], ...} or a bare list. Anything else (path.txt,
-    .csv): one point per line, read leniently (see parse_points_text)."""
     opts: dict = {}
     if path.lower().endswith(".json"):
         with open(path, encoding="utf-8-sig") as f:
@@ -121,12 +96,12 @@ def describe_points(pts: List[Point], k: int = 3) -> str:
 @dataclass
 class CurriculumConfig:
     mode: str = "none"
-    stage_size: int = 5  # points added per stage
-    threshold: float = 0.7  # frontier success rate needed to advance
-    window: int = 20  # ... measured over this many frontier episodes
-    mix: float = 0.2  # share of episodes drawn from the older part of the pool
+    stage_size: int = 5
+    threshold: float = 0.7
+    window: int = 20
+    mix: float = 0.2
     goal_radius: float = 2.0
-    goal_max_speed: Optional[float] = None  # None = reaching the circle is enough, at any speed
+    goal_max_speed: Optional[float] = None
 
 
 class Curriculum:
@@ -150,22 +125,19 @@ class Curriculum:
         else:
             self.n_stages = max(1, math.ceil(self.last / cfg.stage_size))
         self.stage = 0
-        self.history: deque = deque(maxlen=cfg.window)  # frontier outcomes in the current stage
-        self.stage_eps = [0] * self.n_stages  # frontier episodes / successes per stage, ever
+        self.history: deque = deque(maxlen=cfg.window)
+        self.stage_eps = [0] * self.n_stages
         self.stage_succ = [0] * self.n_stages
         self.last_rate: Optional[float] = None
 
-    # --- pools ---
     def pool(self, stage: Optional[int] = None) -> Tuple[List[int], List[int], int]:
-        """(all start indices unlocked, frontier chunk of them, goal index) for a stage."""
         s = self.stage if stage is None else stage
         size, last = self.cfg.stage_size, self.last
         if self.cfg.mode == "none":
             return [0], [0], last
-        g = min(last, size * (s + 1))  # forward: the goal moves out
+        g = min(last, size * (s + 1))
         return list(range(0, g)), list(range(max(0, g - size), g)), g
 
-    # --- sampling and sections ---
     def sample(self) -> Tuple[Section, dict]:
         pool, frontier, stage_goal = self.pool()
         older = [i for i in pool if i not in set(frontier)]
@@ -183,22 +155,19 @@ class Curriculum:
             name=f"p{start}_to_p{goal}", start_pos=self.points[start],
             waypoints=self.points[start + 1:goal],
             goal=Goal(center=self.points[goal], radius=self.cfg.goal_radius, max_speed=self.cfg.goal_max_speed),
-            start_slot="",  # always resetat the point's coordinates
+            start_slot="",
             progress_offset=self.cum[start])
 
     def full_section(self) -> Section:
-        """The whole route, point 0 to the final point: for evaluation and for the position scaling."""
         return self.section(0, self.last)
 
-    # --- outcomes ---
     def record(self, success: bool, from_frontier: bool = True) -> bool:
-        """Report an episode. Returns True if the stage just advanced."""
         if not from_frontier:
             return False
         self.stage_eps[self.stage] += 1
         self.stage_succ[self.stage] += int(success)
         self.history.append(int(success))
-        self.last_rate = self.rate()  # before a possible advance clears the window
+        self.last_rate = self.rate()
         if (self.stage < self.n_stages - 1 and len(self.history) >= self.cfg.window
                 and self.rate() >= self.cfg.threshold):
             self.stage += 1
@@ -207,7 +176,6 @@ class Curriculum:
         return False
 
     def rate(self) -> Optional[float]:
-        """Success rate over the last `window` frontier episodes of this stage (None before any)."""
         return sum(self.history) / len(self.history) if self.history else None
 
     def stage_rate(self, stage: int) -> Optional[float]:
@@ -224,7 +192,6 @@ class Curriculum:
                 f"(frontier {frontier[0]}..{frontier[-1]}), goal point {goal}, "
                 f"success {'-' if r is None else f'{r:.0%}'} over {len(self.history)} episodes")
 
-    # --- checkpoint ---
     def state_dict(self) -> dict:
         return {"stage": self.stage, "history": list(self.history), "stage_eps": list(self.stage_eps),
                 "stage_succ": list(self.stage_succ), "rng": self.rng.bit_generator.state,

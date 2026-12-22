@@ -1,13 +1,3 @@
-"""Learning curves from a run's episodes.csv. Works on a run that is still going or was interrupted.
-
-    python -m agent.plot_learning runs/path            # writes learning_curves.png, loss_curve.png and q_curve.png
-    python -m agent.plot_learning runs/path --window 30 --show
-
-The CSV is flushed after every episode, so you can run this while training. A half-written last
-row is ignored. Needs matplotlib (pip install matplotlib) for the picture; the text summary
-does not.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -20,7 +10,6 @@ NUMERIC = ("episode", "env_steps", "length", "return", "success", "died", "stall
 
 
 def read_episodes(path: str) -> List[Dict[str, Optional[float]]]:
-    """Rows as dicts of floats (None for empty cells). Rows that are cut off or unreadable are skipped."""
     rows: List[Dict[str, Optional[float]]] = []
     with open(path, newline="") as f:
         reader = csv.reader(f)
@@ -29,7 +18,7 @@ def read_episodes(path: str) -> List[Dict[str, Optional[float]]]:
             return rows
         for raw in reader:
             if len(raw) != len(header):
-                continue  # the last row may be half written
+                continue
             row: Dict[str, Optional[float]] = {}
             try:
                 for k, v in zip(header, raw):
@@ -78,8 +67,6 @@ def summarize(rows) -> str:
 
 
 def draw_loss(ax, rows, window: int) -> bool:
-    """Mean loss per episode with a rolling average. Episodes before learning starts have no loss
-    and are left out. Returns False (and writes a note on the axes) if there is none yet."""
     pts = [(int(r["episode"]), r["mean_loss"]) for r in rows if r.get("mean_loss") is not None]
     ax.set_ylabel("loss (mean per episode)")
     if not pts:
@@ -93,8 +80,6 @@ def draw_loss(ax, rows, window: int) -> bool:
 
 
 def draw_q(ax, rows, window: int) -> bool:
-    """Per episode: the mean over its steps of the largest Q-value (the agent's estimate of the best
-    achievable return) and of the Q-value of the action it took, each with a rolling average."""
     ax.set_ylabel("Q-value (mean per episode)")
     got = False
     for key, color, label in (("mean_max_q", "C0", "max Q"), ("mean_chosen_q", "C2", "Q of chosen action")):
@@ -113,7 +98,6 @@ def draw_q(ax, rows, window: int) -> bool:
 
 
 def plot_q(rows, out_path: str, window: int = 20) -> Optional[str]:
-    """q_curve.png: the Q-values alone. None if this run didn't log any."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -132,7 +116,6 @@ def plot_q(rows, out_path: str, window: int = 20) -> Optional[str]:
 
 
 def plot_loss(rows, out_path: str, window: int = 20) -> Optional[str]:
-    """loss_curve.png: the loss alone. None if no episode has a loss yet."""
     import matplotlib
 
     matplotlib.use("Agg")
