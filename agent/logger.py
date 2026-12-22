@@ -1,11 +1,3 @@
-"""Transition logging.
-
-transitions.csv has one row per macro-action step with the RAW (unnormalized) mod frames
-before and after, so the data can train a dynamics model later (model-based extension)
-or be re-normalized with different scales.
-episodes.csv has one row per episode, for learning curves in the report.
-"""
-
 from __future__ import annotations
 
 import csv
@@ -15,7 +7,6 @@ from .protocol import Frame
 
 EPISODE_COLS = ["episode", "env_steps", "length", "return", "success", "died", "falls", "stalled", "best_progress", "route_length",
                 "best_height", "start_height", "epsilon", "mean_loss", "wall_s", "mean_max_q", "mean_chosen_q",
-                # curriculum runs only (empty otherwise)
                 "stage", "n_stages", "start_index", "goal_index", "from_frontier", "stage_success_rate", "advanced"]
 
 
@@ -36,7 +27,7 @@ class RunLogger:
         path = os.path.join(run_dir, "episodes.csv")
         new = not os.path.exists(path)
         self._cols = EPISODE_COLS
-        if not new:  # resuming an older run: keep its columns so rows stay aligned
+        if not new:
             with open(path, newline="") as f:
                 self._cols = next(csv.reader(f), EPISODE_COLS)
         self._ef = open(path, "a", newline="")

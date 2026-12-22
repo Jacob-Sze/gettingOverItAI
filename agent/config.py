@@ -1,9 +1,3 @@
-"""Every tunable number lives here, so experiments change one place.
-
-World-unit scales (reach, position scales) are first guesses. Run
-`python -m agent.actions --calibrate` against the real game and update them.
-"""
-
 from __future__ import annotations
 
 import math
@@ -13,82 +7,56 @@ from typing import List, Optional, Tuple
 
 
 def default_io_dir() -> str:
-    # Same folder as the mod's AgentIO.Directory setting (BepInEx/config/*.cfg).
     return os.environ.get("GOI_IO_DIR", os.path.join(os.getcwd(), "agent_io"))
 
 
 @dataclass
 class EnvConfig:
-    # --- I/O ---
     io_dir: str = field(default_factory=default_io_dir)
     frame_timeout_s: float = 2.0
 
-    # --- macro-actions ---
-    # "offset" (default): dLearn.py's scheme. An action is a mouse offset at one of num_angles
-    #   angles and one of pixel_radii radii. One relative mouse delta (new offset minus the previous
-    #   one) is sent at the start of the action, then the mouse is left alone for hold_time_s.
-    #   800 counts is past the game's cap, so the hammer fully extends. No calibration needed.
-    # "closed_loop": steer the hammer target every frame toward radii x hammer_reach (world units)
-    #   using the target the mod reports. Needs pixels_per_unit and hammer_reach calibrated.
     action_mode: str = "offset"
-    num_angles: int = 8  # x2 radii = 32 actions; fewer angles (e.g. 8) learn faster
-    pixel_radii: Tuple[float, ...] = (100.0, 800.0)  # offset mode, mouse counts
-    # Screen-edge guard (see actions.CursorGuard): "off", "episode" (recenter the cursor once per
-    # episode, during the settle) or "edge" (also before a move that would hit a screen edge).
+    num_angles: int = 8
+    pixel_radii: Tuple[float, ...] = (100.0, 800.0)
     recenter_cursor: str = "episode"
     edge_margin_px: int = 300
-    resync_offset: bool = False  # offset mode: correct the tracked offset from the reported target (see actions.py)
-    radii: Tuple[float, ...] = (0.5, 1.0)  # closed_loop mode, as a fraction of hammer_reach
-    hammer_reach: float = 2.0  # world units, max |hammer - pot| (closed_loop; also scales hammer features)
-    hold_time_s: float = 0.16  # how long each macro-action holds its target (~8 frames at 50 Hz)
-                               # Game time, so it stays correct if timeScale changes.
+    resync_offset: bool = False
+    radii: Tuple[float, ...] = (0.5, 1.0)
+    hammer_reach: float = 2.0
+    hold_time_s: float = 0.16
 
-    # --- observation ---
-    # "basic": pot x, y, vx, vy, angvel + hammer dx, dy               (7 dims)
-    # "full":  basic + hammer contact, pot contact + target dx, dy    (11 dims)
     obs_mode: str = "basic"
-    pos_center: Tuple[float, float] = (0.0, 0.0)  # subtract before scaling (start of the section)
-    pos_scale: Tuple[float, float] = (20.0, 20.0)  # world units -> ~[-1, 1]
-    vel_scale: float = 10.0  # world units/s
-    angvel_scale: float = 360.0  # degrees/s
+    pos_center: Tuple[float, float] = (0.0, 0.0)
+    pos_scale: Tuple[float, float] = (20.0, 20.0)
+    vel_scale: float = 10.0
+    angvel_scale: float = 360.0
 
-    # --- reward ---
-    # With a section, progress = arc length along its route and Phi = k * progress. Without one,
-    # progress = height and Phi = k * (height - start height). See reward.py.
-    gamma: float = 0.99  # must match the agent's gamma for shaping to be policy-invariant
-    progress_shaping: float = 0.1  # k
-    new_max_bonus: float = 0.2  # per unit of progress beyond the best this episode
-    success_bonus: float = 15.0  # pot reaches the goal circle (sections only)
-    # A fall (airborne phase landing >= fall_threshold below its highest point) is only counted in
-    # the logs; fall_penalty is charged only if the landing made no forward progress.
+    gamma: float = 0.99
+    progress_shaping: float = 0.1
+    new_max_bonus: float = 0.2
+    success_bonus: float = 15.0
     fall_threshold: float = 3.0
     fall_penalty: float = 0.0
-    # Death ends the episode (terminal) with death_penalty. Real deaths come from the mod (touching
-    # the water by the start). The optional checks below also count falling more than
-    # death_below_start below the start, or death_behind_start behind it (against the route's first
-    # direction), as death. Sections can override both.
     death_penalty: float = 3.0
     death_below_start: Optional[float] = None
     death_behind_start: Optional[float] = None
-    death_settle_s: float = 1.0  # after a real death, let the game's own reset finish this long before ours
-    step_penalty: float = .0001  # optional time cost per step
+    death_settle_s: float = 1.0
+    step_penalty: float = .0001
 
-    # --- episodes ---
-    max_steps: int = 3000  # ~3 min of game time
-    stall_steps: Optional[int] = None  # opt in: truncate after this many steps with no new best progress
-    stall_min_gain: float = 0.1  # progress gain (world units) that counts as "new best" for the stall check
-    reset_slot: str = "default"  # slot used when there is no section
-    settle_time_s: float = 0.3  # wait at least this long after a reset teleport
-    settle_max_s: float = 3.0  # ... and until the pot is at rest, but no longer than this
-    rest_speed: float = 0.2  # world units/s that counts as at rest after a reset
-    start_jitter: float = 0.05  # pot start shifted by up to this many world units in x and y
-    hammer_jitter: float = 0.3  # hammer start target: random point within this fraction of reach
-    time_scale: Optional[float] = None  # e.g. 2.0; experimental
+    max_steps: int = 3000
+    stall_steps: Optional[int] = None
+    stall_min_gain: float = 0.1
+    reset_slot: str = "default"
+    settle_time_s: float = 0.3
+    settle_max_s: float = 3.0
+    rest_speed: float = 0.2
+    start_jitter: float = 0.05
+    hammer_jitter: float = 0.3
+    time_scale: Optional[float] = None
 
-    # --- mouse control (real game only) ---
-    pixels_per_unit: float = 60.0  # mouse counts per world unit of target movement (calibrate!)
-    mouse_gain: float = 0.7  # fraction of the target error corrected per frame
-    max_mouse_step: int = 200  # clip per-frame mouse delta (counts)
+    pixels_per_unit: float = 60.0
+    mouse_gain: float = 0.7
+    max_mouse_step: int = 200
 
     @property
     def num_actions(self) -> int:
@@ -99,15 +67,12 @@ class EnvConfig:
         return {"basic": 11}[self.obs_mode]
 
     def action_targets(self) -> List[Tuple[float, float]]:
-        """Index = action id.
-        offset:      (dx, dy) mouse offset in counts, screen coordinates (y down).
-        closed_loop: (dx, dy) hammer target relative to the pot, world units, y up."""
         if self.action_mode == "offset":
             out = []
             for k in range(self.num_angles):
                 th = 2 * math.pi * k / self.num_angles
                 for r in self.pixel_radii:
-                    out.append((r * math.cos(th), -r * math.sin(th)))  # top-left origin: -y is up
+                    out.append((r * math.cos(th), -r * math.sin(th)))
             return out
         if self.action_mode != "closed_loop":
             raise ValueError(f"action_mode must be 'offset' or 'closed_loop', not {self.action_mode!r}")
@@ -128,7 +93,7 @@ class DQNConfig:
     buffer_size: int = 100_000
     learning_starts: int = 1_000
     train_every: int = 4
-    target_update_every: int = 1_000  # hard copy, in gradient updates for DTQN
+    target_update_every: int = 1_000
     double_dqn: bool = True
     grad_clip: float = 1.0
     eps_start: float = 1.0
@@ -144,23 +109,18 @@ class DQNConfig:
 
 @dataclass
 class DTQNConfig(DQNConfig):
-    # Observation encoder before the Transformer; projects obs_dim -> d_model.
     hidden: Tuple[int, ...] = (128,)
     d_model: int = 128
     num_heads: int = 4
     num_layers: int = 2
     ffn_dim: int = 256
     dropout: float = 0.0
-    transformer_gate: str = "gru"  # "gru" (GTrXL gating) or "res" (standard residual)
-    pos_enc: str = "learned"       # "learned" or "sinusoidal"
-    # Sliding context window: 16 steps * 0.16 s/step ≈ 2.56 s of swing history.
+    transformer_gate: str = "gru"
+    pos_enc: str = "learned"
     context_len: int = 16
-    # 0 = train on all intermediate positions (standard DTQN); >0 masks truncated mid-episode prefixes.
     burn_in: int = 0
-    # Each batch item contributes (context_len - burn_in) = 16 TD targets -> 512 targets/update.
     batch_size: int = 32
-    # Stabilization (value rescaling + hard target syncs)
-    tau: float = 0.0  # 0.0 = hard target copy every target_update_every gradient updates
+    tau: float = 0.0
     weight_decay: float = 1e-4
     adam_eps: float = 1e-4
     obs_clip: float = 5.0

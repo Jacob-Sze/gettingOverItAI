@@ -1,16 +1,3 @@
-"""Gym-style environment around a Backend (real game or mock).
-
-    env = GOIEnv(backend, cfg, section=None)
-    obs = env.reset()
-    obs, reward, terminated, truncated, info = env.step(action)
-
-Same return shape as gymnasium, without depending on it.
-terminated: reached the goal (and slower than the goal's max_speed, if it has one), or died.
-            The learner does not bootstrap past it.
-truncated:  hit max_steps (or, if enabled, no new best progress for stall_steps steps). The learner bootstraps.
-Falling, moving left or leaving the route never ends an episode.
-"""
-
 from __future__ import annotations
 
 import math
@@ -28,11 +15,10 @@ from .reward import RewardShaper
 
 @dataclass
 class ResetSpec:
-    """What a backend needs to start an episode."""
-    slot: str  # mod checkpoint slot (real game)
-    start_pos: Optional[Tuple[float, float]]  # pot position of that slot (mock uses it)
-    pot_offset: Tuple[float, float]  # start jitter, world units
-    hammer_target: Tuple[float, float]  # hammer target relative to the pot during settling
+    slot: str
+    start_pos: Optional[Tuple[float, float]]
+    pot_offset: Tuple[float, float]
+    hammer_target: Tuple[float, float]
 
 
 class GOIEnv:
@@ -41,7 +27,6 @@ class GOIEnv:
         self.cfg = cfg
         self.section = section
         if section is not None:
-            # scale positions to the section's own bounding box so they land in about [-1, 1]
             cfg.pos_center, cfg.pos_scale = section.bounds()
             self._progress_scale = float(section.route.length)
         else:
@@ -54,14 +39,11 @@ class GOIEnv:
         self.steps = 0
 
     def set_bounds(self, pos_center: Tuple[float, float], pos_scale: Tuple[float, float], progress_scale: float) -> None:
-        """Set shared observation scaling across multiple sections."""
         self.cfg.pos_center = pos_center
         self.cfg.pos_scale = pos_scale
         self._progress_scale = float(progress_scale)
 
     def set_section(self, section) -> None:
-        """Switch the task for the next episode (curriculum). Position and progress scaling stay as set by
-        the constructor or set_bounds(), so observations mean the same thing in every episode."""
         self.section = section
         self.shaper.section = section
 
@@ -112,19 +94,17 @@ class GOIEnv:
         died = False
         delta = None
         if self.offsets is not None:
-            # dLearn.py: one relative mouse delta to the new offset, then leave the mouse alone
             delta = self.offsets.delta_for((tx, ty), start)
             self.backend.mouse_move(*delta)
-        # Hold for hold_time_s of game time, so it doesn't depend on frame rate or timeScale.
         while True:
             fr = self.backend.wait_frame() if self.offsets is not None else self.backend.step_frame(tx, ty)
             frames += 1
             self.shaper.track(fr)
             if self._success(fr):
-                success = True  # reached the checkpoint: end now
+                success = True
                 break
             if fr.deaths > self._deaths0 or fr.dying or self.shaper.is_dead(fr):
-                died = True  # real death (the game is about to reset the player), or fell out of the section
+                died = True
                 break
             if fr.time - start.time >= self.cfg.hold_time_s:
                 break

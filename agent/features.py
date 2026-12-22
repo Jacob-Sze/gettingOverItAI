@@ -9,7 +9,7 @@ import numpy as np
 from .config import EnvConfig
 from .protocol import Frame
 
-CLIP = 3.0  # scales are rough, so allow some headroom past [-1, 1] but stop blow-ups
+CLIP = 3.0
 
 
 def _nz(v: float) -> float:

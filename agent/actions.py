@@ -1,18 +1,3 @@
-"""Macro-actions and the backend that drives the real game.
-
-A macro-action puts the hammer target at an offset from the pot and holds it for hold_time_s.
-EnvConfig.action_targets() lists the offsets.
-
-Default ("offset" mode, from dLearn.py): one relative mouse delta per action, then the mouse is left
-alone. "closed_loop" mode instead steers the target every frame using the position the mod
-reports (targetDx/Dy), and falls back to open-loop tracking if that is NaN.
-
-Calibration for closed_loop (game open, standing on flat ground):
-    python -m agent.actions --calibrate --io-dir "<game folder>/agent_io"
-prints mouse counts per world unit and the largest hammer reach seen; put them in
-EnvConfig.pixels_per_unit and hammer_reach.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -26,31 +11,26 @@ from .config import EnvConfig
 from .protocol import CommandWriter, Frame, StateFileReader
 
 
-# The mod's paused field. Any nonzero value means: send no input and wait.
 PAUSE_REASONS = {1: "F8", 2: "game window not focused", 3: "game menu open (Escape)"}
 
 
 class CommandRejected(RuntimeError):
-    """The mod ran a command and reported lastCmdOk = 0."""
+    pass
 
 
 class Backend(Protocol):
-    """What GOIEnv needs from a game. GameBackend and MockBackend implement it."""
+    def reset(self, spec) -> Frame: ...
 
-    def reset(self, spec) -> Frame: ...  # spec: env.ResetSpec
+    def step_frame(self, target_dx: float, target_dy: float) -> Frame: ...
 
-    def step_frame(self, target_dx: float, target_dy: float) -> Frame: ...  # closed_loop: steer, next frame
+    def mouse_move(self, dx: int, dy: int) -> None: ...
 
-    def mouse_move(self, dx: int, dy: int) -> None: ...  # offset: one relative mouse delta
-
-    def wait_frame(self) -> Frame: ...  # next frame, no input
+    def wait_frame(self) -> Frame: ...
 
     def close(self) -> None: ...
 
 
 class Win32Mouse:
-    """Relative mouse movement through user32.mouse_event (no pywin32 needed)."""
-
     MOUSEEVENTF_MOVE = 0x0001
 
     def __init__(self):
@@ -59,7 +39,7 @@ class Win32Mouse:
         import ctypes
 
         self._user32 = ctypes.windll.user32
-        try:  # make Unity pixels match Windows pixels 1:1
+        try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except Exception:
             self._user32.SetProcessDPIAware()
@@ -79,7 +59,6 @@ class Win32Mouse:
         return pt.x, pt.y
 
     def window_rect(self):
-        """Client area of the foreground (game) window in screen pixels: (left, top, right, bottom)."""
         import ctypes
         from ctypes import wintypes
 
@@ -95,29 +74,17 @@ class Win32Mouse:
             self._user32.SetCursorPos(int(x), int(y))
 
     def move(self, dx: int, dy: int) -> None:
-        # Second guard besides the mod's pause flag: never move the cursor over another window.
         if (dx or dy) and self.game_is_foreground():
             self._user32.mouse_event(self.MOUSEEVENTF_MOVE, int(dx), int(dy), 0, 0)
 
 
 class CursorGuard:
-    """Keeps the OS cursor away from the screen edge, where it would stop and swallow mouse moves.
-
-    mode "off": only counts how close to an edge the cursor was. "episode": recenters once per
-    episode (call on_reset during the settle, when the pot is at rest). "edge": also recenters before a
-    move whose delta would take the cursor within `margin` px of the window edge.
-    A recenter is a cursor jump: if the game follows the cursor position (not raw device deltas) it
-    shows up as one stray hammer motion, so it is counted and printed, and "episode" does it only at
-    resets. Needs a mouse with cursor_pos/window_rect/set_cursor_pos (Win32Mouse); others are ignored.
-    """
-
     def __init__(self, mouse, mode: str = "episode", margin: int = 300):
         self.mouse, self.mode, self.margin = mouse, mode, margin
         self.moves = self.near_edge = self.recenters = 0
         self.available = all(hasattr(mouse, n) for n in ("cursor_pos", "window_rect", "set_cursor_pos"))
 
     def _room(self):
-        """Pixels from the cursor to each window edge: (left, up, right, down)."""
         x, y = self.mouse.cursor_pos()
         l, t, r, b = self.mouse.window_rect()
         return x - l, y - t, r - x, b - y
@@ -140,7 +107,6 @@ class CursorGuard:
             self.near_edge += 1
         if self.mode != "edge":
             return
-        # screen y grows downward, mouse dy > 0 moves the cursor down
         after = (left + dx, up + dy, right - dx, down - dy)
         if min(after) < self.margin and min(after) < min(left, up, right, down):
             self.recenter()
@@ -151,15 +117,6 @@ class CursorGuard:
 
 
 class OffsetTracker:
-    """dLearn.py's offset tracking: the hammer's mouse offset is assumed to be the last commanded
-    target, and each action sends (new target - that offset) as one relative mouse delta.
-
-    The game caps how far the hammer target can go, so after an 800-count action the real offset
-    is smaller than the tracked one and later deltas start from the wrong place. With resync=True
-    the tracked offset is replaced at the start of each action by the reported hammer target
-    (targetDx/Dy, world units) times a counts-per-unit ratio estimated from uncapped deltas.
-    """
-
     def __init__(self, resync: bool = False, min_samples: int = 5):
         self.resync = resync
         self.min_samples = min_samples
@@ -168,7 +125,7 @@ class OffsetTracker:
         self.max_target = 0.0
 
     def reset(self) -> None:
-        self.offset = (0.0, 0.0)  # assume centered at the start
+        self.offset = (0.0, 0.0)
 
     @property
     def counts_per_unit(self) -> Optional[float]:
@@ -187,8 +144,6 @@ class OffsetTracker:
         return dx, dy
 
     def learn(self, delta, before: Frame, after: Frame) -> None:
-        """Record counts per world unit from a delta whose start and end were both clearly
-        inside the cap (otherwise the cursor stopped early and the ratio is meaningless)."""
         if math.isnan(before.target_dx) or math.isnan(after.target_dx):
             return
         nb, na = math.hypot(before.target_dx, before.target_dy), math.hypot(after.target_dx, after.target_dy)
@@ -200,7 +155,6 @@ class OffsetTracker:
 
 
 def mouse_delta(err_x: float, err_y: float, cfg: EnvConfig) -> tuple[int, int]:
-    """World-unit target error -> clipped mouse counts. Screen y points down."""
     k = cfg.pixels_per_unit * cfg.mouse_gain
     mx = max(-cfg.max_mouse_step, min(cfg.max_mouse_step, round(err_x * k)))
     my = max(-cfg.max_mouse_step, min(cfg.max_mouse_step, round(-err_y * k)))
@@ -216,10 +170,10 @@ class GameBackend:
         self.mouse = mouse if mouse is not None else Win32Mouse()
         self.cursor = CursorGuard(self.mouse, cfg.recenter_cursor, cfg.edge_margin_px)
         self.last: Optional[Frame] = None
-        self._open_loop_offset = (0.0, 0.0)  # fallback only
+        self._open_loop_offset = (0.0, 0.0)
         self._slot_saved = False
         self._deaths_handled = 0
-        self._slot_missing = set()  # section slots the mod doesn't have: use resetat instead
+        self._slot_missing = set()
         self._was_paused = 0
         if cfg.time_scale is not None:
             self._command("timescale", str(cfg.time_scale))
@@ -230,7 +184,7 @@ class GameBackend:
         while True:
             fr = self._next()
             if fr.paused:
-                deadline = time.monotonic() + timeout  # the mod may be frozen; don't time out while paused
+                deadline = time.monotonic() + timeout
             if fr.cmd_ack >= seq:
                 if check and fr.cmd_ack == seq and not fr.cmd_ok:
                     raise CommandRejected(f"Mod rejected '{cmd},{','.join(map(str, args))}' (see the BepInEx log).")
@@ -243,13 +197,6 @@ class GameBackend:
         self._slot_saved = True
 
     def reset(self, spec) -> Frame:
-        """Teleport to the episode start.
-
-        Section with a saved slot (save-start): reset,<slot>,dx,dy restores that exact pose.
-        Section without one: resetat,x,y,dx,dy puts the pot at the section's start_pos in the
-        mod's template pose (upright), nudged up until clear of terrain.
-        No section: the spot the player was standing on when training started.
-        """
         self._wait_for_game_respawn()
         dx, dy = (f"{v:.4f}" for v in spec.pot_offset)
         if spec.start_pos is None:
@@ -275,10 +222,7 @@ class GameBackend:
                         f"{spec.slot}") from None
             self.last = fr
         self._open_loop_offset = (0.0, 0.0)
-        self.cursor.on_reset()  # cursor back at the window center before the hammer settles
-        # Settle: the pot comes to rest (after resetat it may drop a little onto the ground). In
-        # closed_loop mode the hammer also moves to its jittered start target; in offset mode the
-        # mouse is left alone, as dLearn.py did.
+        self.cursor.on_reset()
         t0 = self.last.time
         while True:
             if self.cfg.action_mode == "closed_loop":
@@ -291,8 +235,6 @@ class GameBackend:
                 return self.last
 
     def _wait_for_game_respawn(self) -> None:
-        """After a real death the game resets the player itself ~1 s later. Teleporting before that
-        would be undone by the game's reset, so wait for it to finish, then a little longer."""
         fr = self._next()
         if not fr.dying and fr.deaths == self._deaths_handled:
             return
@@ -311,13 +253,12 @@ class GameBackend:
         return fg is not None and not fg()
 
     def _next(self) -> Frame:
-        """Next frame. While paused (F8, window not focused, game menu open) wait as long as it takes."""
         while True:
             try:
                 fr = self.reader.wait_next(self.cfg.frame_timeout_s)
             except TimeoutError:
                 if self._paused():
-                    continue  # Unity can stop updating entirely when it isn't focused
+                    continue
                 raise
             paused = int(fr.paused)
             if paused != self._was_paused:
@@ -327,7 +268,6 @@ class GameBackend:
             return fr
 
     def mouse_move(self, dx: int, dy: int) -> None:
-        """One relative mouse delta (offset mode). Waits out a pause first, so the delta is never lost."""
         while self._paused():
             self.last = self._next()
         self.cursor.before_move(dx, dy)
@@ -340,7 +280,7 @@ class GameBackend:
     def step_frame(self, target_dx: float, target_dy: float) -> Frame:
         fr = self.last
         if fr is not None and fr.paused:
-            pass  # paused: no mouse input; game time is frozen, so the macro-action just waits
+            pass
         elif fr is not None and not math.isnan(fr.target_dx):
             self.mouse.move(*mouse_delta(target_dx - fr.target_dx, target_dy - fr.target_dy, self.cfg))
         else:
@@ -356,7 +296,6 @@ class GameBackend:
 
 
 def calibrate(cfg: EnvConfig, counts: int = 40, trials: int = 8) -> None:
-    """Send known mouse deltas and measure how far the game's hammer cursor moves."""
     reader = StateFileReader(os.path.join(cfg.io_dir, "state.txt"))
     mouse = Win32Mouse()
     ratios, reach = [], 0.0
@@ -371,7 +310,7 @@ def calibrate(cfg: EnvConfig, counts: int = 40, trials: int = 8) -> None:
         if moved > 1e-4 and not math.isnan(moved):
             ratios.append(counts / moved)
         print(f"trial {i}: cursor moved {moved:.3f} units for {counts} counts")
-    for _ in range(4):  # sweep out to full reach
+    for _ in range(4):
         mouse.move(0, -1000)
         for _ in range(15):
             fr = reader.wait_next(cfg.frame_timeout_s)
