@@ -1,0 +1,660 @@
+\documentclass{article}
+
+% Final paper typeset with the NeurIPS 2026 style.
+% The [preprint] option shows author names and removes submission line numbers.
+\usepackage[preprint]{neurips_2026}
+
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{hyperref}       % hyperlinks
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+% \usepackage{microtype}      % microtypography
+\usepackage{xcolor}         % colors
+\usepackage{amsmath}
+\usepackage{graphicx}       % figures
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc}
+
+\title{Getting Over It: Deep Transformer Double Q-Learning to Climb in a Physics Game}
+
+\author{%
+  Connor Lum \\
+  Rutgers University \\
+  \texttt{ckl55@scarletmail.rutgers.edu} \\
+  \And
+  Jacob Sze \\
+  Rutgers University \\
+  \texttt{jms1200@scarletmail.rutgers.edu} \\
+}
+
+
+\begin{document}
+
+
+\maketitle
+
+
+\begin{abstract}
+\emph{Getting Over It with Bennett Foddy} is a physics-based climbing game played entirely with the mouse, where the player controls a man in a pot whose only way to move is by swinging a sledgehammer. A C\# mod loaded into the game's Unity runtime reads the physics state of the pot and hammer, communicates the state to a Python learner, and teleports the player to set positions at the beginning of each training episode. We pose the climb as a partially observable Markov decision process (POMDP) with 12 observed features, 16 actions (mouse offsets held for 0.16\,s of game time), and a potential-based reward that follows a hand-placed route. The agent is a Deep Transformer Q-Network (DTQN) --- a causal transformer that reads the last 16 observations and outputs the value of each action, trained with clipped double Q-learning, one route section at a time. We describe the interface and the modeling choices in detail as we learn the best way to represent this game as a reinforcement-learning environment.
+\end{abstract}
+
+\section{Introduction}
+In \emph{Getting Over It}, the player controls a man in a cauldron who climbs a
+mountain with a sledgehammer. The mouse position sets where the hammer head should go, relative to the pot. When the head is pressed against terrain the pot is pushed the other way, so climbing
+is a matter of hooking the hammer on the terrain and pulling or vaulting. There are no checkpoints, so one bad swing can drop the player a long way down. The game has a single continuous control and
+rigid-body physics with friction and contact, and progress is rare and easy to lose. That makes it a hard but well-defined test for an agent that learns from interaction.
+
+Figure~\ref{fig:system} shows the whole system. We describe the system in four parts:
+\begin{enumerate}
+  \item A \textbf{game interface}: a BepInEx
+    plugin that exposes the pot and hammer state every frame, accepts reset and save
+    commands, and detects the game's own deaths and pauses.
+  \item A \textbf{POMDP formulation} for the climb: a 12-feature observation of the pot and
+    hammer, 16 actions (mouse offsets at 8 angles and 2 radii, each held for 0.16\,s), and a
+    potential-based reward for progress along a hand-placed route.
+  \item A \textbf{transformer Q-learning agent} (DTQN) that acts on a short history of observations
+    to cope with what a single observation leaves out, trained one route section at a time with resets
+    to section starts.
+  \item \textbf{Tools} that turn training logs into the
+    figures and tables to visualize progress.
+\end{enumerate}
+All code is at \url{https://github.com/Jacob-Sze/gettingOverItAI}.
+
+\begin{figure}[!htb]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=0.9cm, inner sep=3pt},
+  game/.style={box, fill=blue!6},
+  py/.style={box, fill=orange!8},
+  file/.style={draw, align=center, fill=gray!8, inner sep=2pt, minimum height=0.55cm},
+  arr/.style={-{Stealth[length=4pt]}, thick},
+  >=Stealth]
+  % game side
+  \node[game, minimum width=3.2cm] (unity) {Getting Over It\\(Unity, Rigidbody2D physics)};
+  \node[game, minimum width=3.2cm, below=1.3cm of unity] (mod) {BepInEx mod (\texttt{mod.cs})\\read state, reset, pause};
+  \draw[arr] (unity) -- node[right, align=left, inner sep=4pt]{pot, hammer tip,\\contacts, deaths} (mod);
+  % files
+  \node[file, right=1.25cm of mod, yshift=0.45cm] (state) {\texttt{agent\_io/state.txt}\\one line per frame};
+  \node[file, right=1.25cm of mod, yshift=-0.45cm] (cmd) {\texttt{agent\_io/command.txt}\\\texttt{seq,reset,path1,...}};
+  \draw[arr] (mod.east) ++(0,0.2) -- (state.west);
+  \draw[arr] (cmd.west) -- ++(-0.6,0) |- ($(mod.east)+(0,-0.2)$);
+  % python side
+  \node[py, right=1.25cm of state, yshift=-0.45cm, minimum width=2.9cm] (env) {\texttt{GOIEnv} (Python)\\features, reward, episodes};
+  \node[py, above=0.55cm of env, minimum width=2.9cm] (agent) {DTQN agent\\$\varepsilon$-greedy over 16 actions};
+  \node[py, below=0.55cm of env, minimum width=2.9cm] (log) {Replay buffer + logs\\\texttt{episodes.csv}, \texttt{transitions.csv}};
+  \draw[arr] (state.east) -- ++(0.35,0) |- ($(env.west)+(0,0.2)$);
+  \draw[arr] ($(env.west)+(0,-0.2)$) -- ++(-0.35,0) |- (cmd.east);
+  \draw[arr] (env) -- node[right]{$o_t, r_t$} (agent);
+  \draw[arr] (env) -- (log);
+  % mouse
+  \coordinate (top) at ($(unity.north)+(0,0.4)$);
+  \draw[arr, dashed, blue!60!black] (agent.north) -- (agent.north |- top) -- node[above]{action $a_t$: relative mouse delta (Win32 \texttt{mouse\_event}), one per action} (unity.north |- top) -- (unity.north);
+\end{tikzpicture}}
+\caption{System overview. The mod runs inside the game process and talks to the Python learner
+through two small text files. Actions reach the game through mouse movement;
+the mod is only used to observe, pause and reset.}
+\label{fig:system}
+\end{figure}
+
+\section{Turning the game into an environment}
+
+\subsection{Reading the physics from inside the game}
+The game is built with Unity and runs its physics on \texttt{Rigidbody2D} objects. BepInEx loads a plugin into the game's Mono runtime, where it can find these objects by
+reflection. Our plugin (\texttt{mod.cs}) reads the following on every
+Unity frame:
+\begin{itemize}
+  \item \textbf{Pot.} Position $(x,y)$ and linear velocity $(v_x,v_y)$ in world units, read from the body
+    that the game's own sound script uses for the pot, so that we are sure to read the right body.
+  \item \textbf{Hammer.} The position of the hammer head relative to the
+    pot; the direction of that offset as an angle, in whole degrees; and the angular velocity of the hammer, clamped to $\pm360$°/s.
+  \item \textbf{Contacts.} Whether the hammer touches anything outside the player's own body, from a
+    physics query on the game's hammer collider, and whether the pot touches the ground, from the flag
+    the game's sound script uses for scraping sounds.
+  \item \textbf{Deaths and pauses.} The game ``kills'' the player by touching a reset zone, the water left
+    of the start, which triggers its own one-second fade and a reset to the beginning. The mod reports a death counter and a
+    \emph{dying} flag so the learner waits for the game's reset before issuing its own. Pausing (a hot key,
+    the Escape menu, or the window losing focus) sets \texttt{Time.timeScale} to 0 and is reported,
+    so no episode is corrupted while a person uses the computer.
+\end{itemize}
+It also switches on the game's trackpad control setting, which our mouse actions were designed
+around, and it runs four commands (Table~\ref{tab:commands}).
+
+\begin{table}[!htb]
+\caption{Commands the mod accepts in \texttt{command.txt}. A command runs once, when its sequence
+number increases, and the mod echoes the number and a success flag back in \texttt{state.txt}.}
+\label{tab:commands}
+\centering\footnotesize
+\begin{tabular}{@{}ll@{}}
+\toprule
+Command & Effect \\
+\midrule
+\texttt{save,<slot>} & store the position and rotation of every player body in a named slot (also on disk) \\
+\texttt{reset,<slot>[,dx,dy]} & teleport to a slot, shifted by $(dx,dy)$, with all velocities set to zero \\
+\texttt{resetat,<x>,<y>[,dx,dy]} & place the pot upright at $(x,y)$ in a template pose, nudged clear of terrain \\
+\texttt{timescale,<x>} & set \texttt{Time.timeScale} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{A file-based protocol}
+The mod rewrites \texttt{agent\_io/state.txt} every frame with one comma-separated line of 20 fields; Python writes one-line commands to \texttt{command.txt}. The cost is a small, variable latency; in exchange, debugging is easier because both files can be opened and read directly.
+
+\subsection{Acting like a player}
+Initially, we considered the idea of allowing the mod to set the hammer target directly. In the end the agent moves the
+real mouse instead and each action is one relative mouse movement sent through the Windows API call
+\texttt{mouse\_event}. This keeps the game's own input handling and hammer controller in the
+loop, so the agent cannot do anything a person could not. The price
+is that the training needs the game window in focus, and the cursor has to be
+re-centered once per episode so it never sticks at a screen edge.
+
+\subsection{Sections and resets}
+\label{sec:sections}
+On average, it takes a new player about six and a half hours to complete the game. The full climb is far too long for one episode. As such, we split the first part of the mountain into
+three sections, each from a recorded rest point to the next (Figure~\ref{fig:route}). Inside each
+section we placed waypoints by hand along the route a human player takes, wherever the route bends
+(13, 9 and 26 waypoints; Figure~\ref{fig:route}). Together the three sections are 145 units of route
+and climb about 51 units, from the start to roughly the height of the last checkpoint recorded. An episode starts by teleporting the player to the section's start. It then waits until the pot is at rest (at least 0.3\,s, at most 3\,s), and ends when the pot enters a circle of radius 1 around the
+section's goal, when the player dies, or after 1000 steps.
+
+\begin{figure}[!htb]
+\centering
+\resizebox{0.82\linewidth}{!}{%
+\begin{tikzpicture}[x=0.155cm, y=0.155cm, font=\small]
+\definecolor{rmblue}{HTML}{257DE0}\definecolor{rmorange}{HTML}{F47230}\definecolor{rmaqua}{HTML}{00B894}
+\draw[gray!20, very thin] (-40,-7) -- (-40,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (-40,-7) {$-40$};
+\draw[gray!20, very thin] (-30,-7) -- (-30,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (-30,-7) {$-30$};
+\draw[gray!20, very thin] (-20,-7) -- (-20,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (-20,-7) {$-20$};
+\draw[gray!20, very thin] (-10,-7) -- (-10,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (-10,-7) {$-10$};
+\draw[gray!20, very thin] (0,-7) -- (0,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (0,-7) {$0$};
+\draw[gray!20, very thin] (10,-7) -- (10,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (10,-7) {$10$};
+\draw[gray!20, very thin] (20,-7) -- (20,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (20,-7) {$20$};
+\draw[gray!20, very thin] (-47,0) -- (28,0);
+\node[left, font=\footnotesize, text=gray!80!black] at (-47,0) {$0$};
+\draw[gray!20, very thin] (-47,10) -- (28,10);
+\node[left, font=\footnotesize, text=gray!80!black] at (-47,10) {$10$};
+\draw[gray!20, very thin] (-47,20) -- (28,20);
+\node[left, font=\footnotesize, text=gray!80!black] at (-47,20) {$20$};
+\draw[gray!20, very thin] (-47,30) -- (28,30);
+\node[left, font=\footnotesize, text=gray!80!black] at (-47,30) {$30$};
+\draw[gray!20, very thin] (-47,40) -- (28,40);
+\node[left, font=\footnotesize, text=gray!80!black] at (-47,40) {$40$};
+\draw[gray!20, very thin] (-47,50) -- (28,50);
+\node[left, font=\footnotesize, text=gray!80!black] at (-47,50) {$50$};
+\draw[gray!70] (-47,-7) -- (28,-7);
+\draw[gray!70] (-47,-7) -- (-47,52);
+\node[font=\small] at (-9.5,-7) [yshift=-0.65cm] {world $x$ (game units)};
+\node[font=\small, rotate=90] at (-47,22.5) [yshift=0.85cm] {world $y$ (game units)};
+\draw[rmblue, line width=1.2pt, line join=round] (-44.255,-2.069) -- (-41.862,-0.319) -- (-38.974,-1.228) -- (-36.107,-0.131) -- (-33.477,-1.396) -- (-31.793,1.127) -- (-31.314,1.633) -- (-31.006,4.7) -- (-29.828,7.516) -- (-27.284,5.941) -- (-24.797,3.872) -- (-25.577,0.891) -- (-26.583,-1.431) -- (-23.796,-0.273) -- (-22.704,-2.078);
+\fill[rmblue, draw=white, line width=0.3pt] (-41.862,-0.319) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-38.974,-1.228) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-36.107,-0.131) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-33.477,-1.396) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-31.793,1.127) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-31.314,1.633) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-31.006,4.7) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-29.828,7.516) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-27.284,5.941) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-24.797,3.872) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-25.577,0.891) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-26.583,-1.431) circle (0.42);
+\fill[rmblue, draw=white, line width=0.3pt] (-23.796,-0.273) circle (0.42);
+\draw[rmblue, densely dashed, thick] (-22.704,-2.078) circle (1);
+\draw[gray] (-31.006,4.7) -- (-38,11.8);
+\node[above, align=center, fill=white, inner sep=1pt] at (-38,11.8) {\textbf{path1}\\13 waypoints};
+\draw[rmorange, line width=1.2pt, line join=round] (-22.704,-2.078) -- (-21.929,0.861) -- (-21.091,3.544) -- (-21.019,6.667) -- (-18.496,8.428) -- (-15.302,8.942) -- (-12.349,9.528) -- (-9.545,8.116) -- (-7.8,5.275) -- (-6.801,2.324) -- (-5.672,-0.826);
+\fill[rmorange, draw=white, line width=0.3pt] (-21.929,0.861) circle (0.42);
+\fill[rmorange, draw=white, line width=0.3pt] (-21.091,3.544) circle (0.42);
+\fill[rmorange, draw=white, line width=0.3pt] (-21.019,6.667) circle (0.42);
+\fill[rmorange, draw=white, line width=0.3pt] (-18.496,8.428) circle (0.42);
+\fill[rmorange, draw=white, line width=0.3pt] (-15.302,8.942) circle (0.42);
+\fill[rmorange, draw=white, line width=0.3pt] (-12.349,9.528) circle (0.42);
+\fill[rmorange, draw=white, line width=0.3pt] (-9.545,8.116) circle (0.42);
+\fill[rmorange, draw=white, line width=0.3pt] (-7.8,5.275) circle (0.42);
+\fill[rmorange, draw=white, line width=0.3pt] (-6.801,2.324) circle (0.42);
+\draw[rmorange, densely dashed, thick] (-5.672,-0.826) circle (1);
+\draw[gray] (-15.302,8.942) -- (-12,15.8);
+\node[above, align=center, fill=white, inner sep=1pt] at (-12,15.8) {\textbf{path2}\\9 waypoints};
+\draw[rmaqua, line width=1.2pt, line join=round] (-5.672,-0.826) -- (-1.949,-0.244) -- (0.888,-1.411) -- (-0.893,1.117) -- (-2.308,3.689) -- (-2.137,6.673) -- (0.182,8.946) -- (3.04,8.201) -- (1.416,10.593) -- (3.457,12.979) -- (3.166,15.998) -- (5.232,18.125) -- (8.312,18.078) -- (10.194,20.268) -- (11.702,22.776) -- (14.738,23.221) -- (15.78,26.261) -- (16.328,29.334) -- (16.505,29.319) -- (16.091,32.133) -- (18.266,34.524) -- (18.282,35.045) -- (18.915,38.116) -- (20.945,40.439) -- (22.498,42.181) -- (22.808,45.239) -- (23.411,48.085) -- (24.874,48.9);
+\fill[rmaqua, draw=white, line width=0.3pt] (-1.949,-0.244) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (0.888,-1.411) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (-0.893,1.117) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (-2.308,3.689) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (-2.137,6.673) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (0.182,8.946) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (3.04,8.201) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (1.416,10.593) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (3.457,12.979) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (3.166,15.998) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (5.232,18.125) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (8.312,18.078) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (10.194,20.268) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (11.702,22.776) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (14.738,23.221) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (15.78,26.261) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (16.328,29.334) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (16.505,29.319) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (16.091,32.133) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (18.266,34.524) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (18.282,35.045) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (18.915,38.116) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (20.945,40.439) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (22.498,42.181) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (22.808,45.239) circle (0.42);
+\fill[rmaqua, draw=white, line width=0.3pt] (23.411,48.085) circle (0.42);
+\draw[rmaqua, densely dashed, thick] (24.874,48.9) circle (1);
+\draw[gray] (11.702,22.776) -- (-6,30.8);
+\node[above, align=center, fill=white, inner sep=1pt] at (-6,30.8) {\textbf{path3}\\26 waypoints};
+\fill[black] (-45.055,-2.869) rectangle (-43.455,-1.269);
+\node[below right] at (-43.755,-2.569) {game start};
+\node[left] at (23.374,48.9) {end};
+\end{tikzpicture}}
+\caption{The three training sections in the game's world coordinates, from the hand-placed
+waypoints in \texttt{sections.json}. Dots are waypoints and dashed circles are goals. Each section
+ends where the next begins.}
+\label{fig:route}
+\end{figure}
+
+\section{The climb is a partially observable MDP}
+
+Underneath, the game can be represented as a Markov decision process $(\mathcal S,\mathcal A,P,R,\gamma)$. Its full
+state $s\in\mathcal S$ is the state of every rigid body, joint and contact in the physics engine, and
+the transition function $P$ is the physics itself. We use
+$\gamma=0.99$ per action. $P$ is never formalized and the agent does not see $s$. It sees an observation $o_t$, the 12 features below, that the mod computes
+from part of $s$. Each section is therefore an episodic partially observable MDP (POMDP). A standard DQN would
+act on $o_t$ alone, treating the observation as if it were the state, which is only as good as $o_t$ is
+close to Markov. Our agent instead acts on a history of observations, $Q(o_{t-15},\dots,o_t,a)$, which
+lets it infer some of what a single observation leaves out. A 16-step window is still finite, so it only
+approximates the full history that a POMDP may in principle require.
+
+\subsection{Observations}
+\label{sec:state}
+The Markov property asks that the observation contain everything about the past that matters for
+the future. Our first proposal, the pot's angular velocity and the hammer head position, fails this
+test, as a pot sliding left and a pot at rest look the same, and so do a pot on the first rock and one
+ten units higher. We therefore give the agent the pot's full rigid-body state and the hammer's
+state relative to the pot (Figure~\ref{fig:obs}). All features are scaled to roughly $[-1,1]$.
+Positions are scaled by the section's bounding box, velocities by 10 units/s, angular velocity by 360°/s, hammer
+offsets by the hammer's reach. The hammer's direction from the pot enters as $(\sin\theta,\cos\theta)$ so
+that 359° and 1° are close.
+
+The twelfth feature, the progress gap, is the distance between the best progress reached so
+far in the episode and the current progress, divided by the route length. It is there because one
+term of the reward (the new-best bonus, below) depends on the episode's history; without the gap the
+reward would not be a function of the observed state.
+
+Even with all twelve features the observation is not the full state of the game. There are still obfuscating factors such as the contact variables being binary, the effect of a mouse movement
+depending on where the hammer target already is, and momentum from a previous swing must be considered. This is why our agent has memory.
+
+\begin{figure}[!htb]
+\centering
+\begin{minipage}[c]{0.44\linewidth}
+\centering
+\begin{tikzpicture}[font=\sffamily\scriptsize, >=Stealth, scale=1.3]
+  \fill[gray!25] (-1.9,-1.15) -- (-1.9,-0.6) -- (1.0,-0.45) -- (1.8,0.62) -- (2.4,0.4) -- (2.4,-1.15) -- cycle;
+  \draw[gray!60] (-1.9,-0.6) -- (1.0,-0.45) -- (1.8,0.62) -- (2.4,0.4);
+  % pot
+  \draw[thick, fill=orange!30] (0,0) circle (0.42);
+  \node[below] at (0,-0.05) {pot};
+  \fill (0,0) circle (0.035);
+  \node[left] at (-0.45,0.3) {$(x,y)$};
+  \draw[->, thick, blue!70!black] (-0.25,0.35) -- (0.05,1.0) node[above]{$(v_x,v_y)$};
+  % hammer, measured from the pot's centre
+  \draw[very thick] (0,0) -- (1.5,0.9);
+  \draw[fill=black, rotate around={31:(1.5,0.9)}] (1.5,0.9) +(-0.07,-0.17) rectangle +(0.07,0.17);
+  \draw[densely dashed, ->] (0,0) -- node[below, pos=0.65]{$\Delta x_h$} (1.5,0);
+  \draw[densely dashed, ->] (1.5,0) -- node[right]{$\Delta y_h$} (1.5,0.9);
+  \draw (0.55,0) arc (0:31:0.55); \node at (0.75,0.18) {$\theta$};
+  \draw[->, red!70!black] (1.25,1.2) arc (110:170:0.4) node[left]{$\omega$};
+\end{tikzpicture}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.54\linewidth}
+\centering\scriptsize
+\begin{tabular}{@{}rll@{}}
+\toprule
+\# & feature & scaling \\
+\midrule
+1--2 & pot position $x, y$ & section box \\
+3--4 & pot velocity $v_x, v_y$ & $\div 10$ \\
+5--6 & hammer direction $\sin\theta, \cos\theta$ & -- \\
+7 & hammer angular velocity $\omega$ & $\div 360$°/s \\
+8 & hammer touches terrain & 0/1 \\
+9 & pot touches terrain & 0/1 \\
+10--11 & hammer head $\Delta x_h, \Delta y_h$ & $\div$ reach \\
+12 & progress gap & $\div$ route length \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+\caption{The agent's observation; the progress gap is appended. Everything is relative to the pot except its own position, so the same swing
+looks the same anywhere on the route.}
+\label{fig:obs}
+\end{figure}
+
+\subsection{Actions}
+
+\begin{figure}[!htb]
+\centering
+\begin{minipage}[c]{0.34\linewidth}
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[scale=1.7, font=\scriptsize, >=stealth]
+\definecolor{rmblue}{HTML}{257DE0}\definecolor{rmorange}{HTML}{F47230}\definecolor{rmaqua}{HTML}{00B894}
+\draw[gray!25] (0,0) circle (1); \draw[gray!25] (0,0) circle (0.4);
+\draw[->, rmblue, thick] (0,0) -- (0.0:1);
+\draw[->, rmorange, very thick] (0,0) -- (0.0:0.4);
+\draw[->, rmblue, thick] (0,0) -- (45.0:1);
+\draw[->, rmorange, very thick] (0,0) -- (45.0:0.4);
+\draw[->, rmblue, thick] (0,0) -- (90.0:1);
+\draw[->, rmorange, very thick] (0,0) -- (90.0:0.4);
+\draw[->, rmblue, thick] (0,0) -- (135.0:1);
+\draw[->, rmorange, very thick] (0,0) -- (135.0:0.4);
+\draw[->, rmblue, thick] (0,0) -- (180.0:1);
+\draw[->, rmorange, very thick] (0,0) -- (180.0:0.4);
+\draw[->, rmblue, thick] (0,0) -- (225.0:1);
+\draw[->, rmorange, very thick] (0,0) -- (225.0:0.4);
+\draw[->, rmblue, thick] (0,0) -- (270.0:1);
+\draw[->, rmorange, very thick] (0,0) -- (270.0:0.4);
+\draw[->, rmblue, thick] (0,0) -- (315.0:1);
+\draw[->, rmorange, very thick] (0,0) -- (315.0:0.4);
+\fill (0,0) circle (0.05);
+\draw[rmorange, very thick] (-1.1,-1.3) -- (-0.85,-1.3) node[right, black] {short: 100 mouse counts};
+\draw[rmblue, thick] (-1.1,-1.55) -- (-0.85,-1.55) node[right, black] {long: 800 counts (full reach)};
+\end{tikzpicture}}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.62\linewidth}
+\centering
+\begin{tikzpicture}[font=\sffamily\scriptsize, >=Stealth, x=0.3cm]
+  \foreach \i in {0,...,15} {
+    \draw[fill=orange!15] (\i,0) rectangle (\i+1,0.45);
+  }
+  \fill[orange!45] (15,0) rectangle (16,0.45);
+  \node[above] at (8,0.5) {each box is one action: one mouse delta, then hold 0.16\,s};
+  \draw[<->] (0,-0.25) -- node[below]{DTQN context: 16 steps $\approx$ 2.6\,s of game time} (16,-0.25);
+  \draw[->] (16.6,0.22) -- (18.4,0.22) node[right, align=left]{$Q(o_{t-15..t},\cdot)$};
+  \draw[thick] (16,0) -- (16,0.45);
+
+  \draw (0,-1.15) -- (16,-1.15);
+  \foreach \i in {0,4,...,16} { \draw (\i,-1.05) -- (\i,-1.25); }
+  \node[below] at (8,-1.25) {$\approx$ 22{,}500 actions per hour of play at time scale 1};
+\end{tikzpicture}
+\end{minipage}
+\caption{Left: the 16 actions, mouse offsets at 8 angles and 2 radii (rings not to scale).
+Right: decision timing. The agent decides every 0.16\,s of game time and sees the last
+16 observations. The hourly figure is the upper bound $3600/0.16$, before reset and settling time.}
+\label{fig:actions}
+\end{figure}
+
+A person moves the mouse continuously, however, a Q-network needs a small discrete action set. Each of our
+actions is a target mouse offset from a fixed origin, at one of 8 angles and one of two
+radii (Figure~\ref{fig:actions}), so $|\mathcal A| = 16$. At the start of an action the agent sends the
+single relative mouse movement that takes the offset from its previous value to the new one, then
+leaves the mouse alone while the game moves the hammer, for $0.16$\,s of game time (about 8--10
+frames). The long radius (800 mouse counts) is past the game's limit, so it always extends the hammer fully. The short radius (100 counts) keeps it close to the pot.
+\newpage
+
+\subsection{Rewards}
+\label{sec:reward}
+The obvious reward, gain in height, fails on our sections. Figure~\ref{fig:height}
+plots height against distance along the route. path1 ends at the same height it starts, and
+both path1 and path2 climb about ten units and then come back down. A height-greedy agent would
+learn to sit on top of the first obstacle. We instead measure \emph{progress} $s$ as the arc
+length of the pot's closest point on the route polyline (Figure~\ref{fig:progress}).
+
+\begin{figure}[!htb]
+\centering
+\resizebox{0.85\linewidth}{!}{%
+\begin{tikzpicture}[x=0.135cm, y=0.075cm, font=\small]
+\definecolor{rmblue}{HTML}{257DE0}\definecolor{rmorange}{HTML}{F47230}\definecolor{rmaqua}{HTML}{00B894}
+\draw[gray!20, very thin] (0,-3) -- (0,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (0,-3) {$0$};
+\draw[gray!20, very thin] (10,-3) -- (10,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (10,-3) {$10$};
+\draw[gray!20, very thin] (20,-3) -- (20,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (20,-3) {$20$};
+\draw[gray!20, very thin] (30,-3) -- (30,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (30,-3) {$30$};
+\draw[gray!20, very thin] (40,-3) -- (40,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (40,-3) {$40$};
+\draw[gray!20, very thin] (50,-3) -- (50,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (50,-3) {$50$};
+\draw[gray!20, very thin] (60,-3) -- (60,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (60,-3) {$60$};
+\draw[gray!20, very thin] (70,-3) -- (70,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (70,-3) {$70$};
+\draw[gray!20, very thin] (80,-3) -- (80,52);
+\node[below, font=\footnotesize, text=gray!80!black] at (80,-3) {$80$};
+\draw[gray!20, very thin] (0,0) -- (84,0);
+\node[left, font=\footnotesize, text=gray!80!black] at (0,0) {$0$};
+\draw[gray!20, very thin] (0,10) -- (84,10);
+\node[left, font=\footnotesize, text=gray!80!black] at (0,10) {$10$};
+\draw[gray!20, very thin] (0,20) -- (84,20);
+\node[left, font=\footnotesize, text=gray!80!black] at (0,20) {$20$};
+\draw[gray!20, very thin] (0,30) -- (84,30);
+\node[left, font=\footnotesize, text=gray!80!black] at (0,30) {$30$};
+\draw[gray!20, very thin] (0,40) -- (84,40);
+\node[left, font=\footnotesize, text=gray!80!black] at (0,40) {$40$};
+\draw[gray!20, very thin] (0,50) -- (84,50);
+\node[left, font=\footnotesize, text=gray!80!black] at (0,50) {$50$};
+\draw[gray!70] (0,-3) -- (84,-3);
+\draw[gray!70] (0,-3) -- (0,52);
+\node[font=\small] at (42,-3) [yshift=-0.65cm] {arc length along the route, $s$ (game units)};
+\node[font=\small, rotate=90] at (0,24.5) [yshift=0.85cm] {height above start};
+\draw[rmblue, line width=1.2pt, line join=round] (0,0) -- (2.965,1.75) -- (5.992,0.841) -- (9.062,1.938) -- (11.98,0.673) -- (15.014,3.196) -- (15.711,3.702) -- (18.793,6.769) -- (21.845,9.585) -- (24.838,8.01) -- (28.073,5.941) -- (31.154,2.96) -- (33.685,0.638) -- (36.703,1.796) -- (38.812,-0.009);
+\node[right, inner sep=1.5pt] at (38.812,-0.009) {path1};
+\draw[rmorange, line width=1.2pt, line join=round] (0,0) -- (3.039,2.939) -- (5.85,5.622) -- (8.974,8.745) -- (12.051,10.506) -- (15.286,11.02) -- (18.297,11.606) -- (21.436,10.194) -- (24.77,7.353) -- (27.886,4.402) -- (31.232,1.252);
+\node[above right, inner sep=1.5pt] at (31.232,1.252) {path2};
+\draw[rmaqua, line width=1.2pt, line join=round] (0,0) -- (3.768,0.582) -- (6.836,-0.585) -- (9.928,1.943) -- (12.864,4.515) -- (15.853,7.499) -- (19.1,9.772) -- (22.053,9.027) -- (24.945,11.419) -- (28.084,13.805) -- (31.117,16.824) -- (34.083,18.951) -- (37.163,18.904) -- (40.051,21.094) -- (42.977,23.602) -- (46.045,24.047) -- (49.259,27.087) -- (52.381,30.16) -- (52.558,30.145) -- (55.402,32.959) -- (58.635,35.35) -- (59.156,35.871) -- (62.292,38.942) -- (65.377,41.265) -- (67.71,43.007) -- (70.784,46.065) -- (73.693,48.911) -- (75.368,49.726);
+\node[right, inner sep=1.5pt] at (75.368,49.726) {path3};
+\end{tikzpicture}}
+\caption{Height of the route above each section's start, against distance along the route. Height
+is a poor measure of progress on path1 and path2, which go up and come back down.}
+\label{fig:height}
+\end{figure}
+
+\begin{figure}[!htb]
+\centering
+\resizebox{0.9\linewidth}{!}{%
+\begin{tikzpicture}[x=0.48cm, y=0.48cm, font=\small]
+\definecolor{rmblue}{HTML}{257DE0}\definecolor{rmorange}{HTML}{F47230}\definecolor{rmaqua}{HTML}{00B894}
+\draw[gray!20, very thin] (-45,-3) -- (-45,8.5);
+\node[below, font=\footnotesize, text=gray!80!black] at (-45,-3) {$-45$};
+\draw[gray!20, very thin] (-40,-3) -- (-40,8.5);
+\node[below, font=\footnotesize, text=gray!80!black] at (-40,-3) {$-40$};
+\draw[gray!20, very thin] (-35,-3) -- (-35,8.5);
+\node[below, font=\footnotesize, text=gray!80!black] at (-35,-3) {$-35$};
+\draw[gray!20, very thin] (-30,-3) -- (-30,8.5);
+\node[below, font=\footnotesize, text=gray!80!black] at (-30,-3) {$-30$};
+\draw[gray!20, very thin] (-25,-3) -- (-25,8.5);
+\node[below, font=\footnotesize, text=gray!80!black] at (-25,-3) {$-25$};
+\draw[gray!20, very thin] (-45.5,-2) -- (-21.5,-2);
+\node[left, font=\footnotesize, text=gray!80!black] at (-45.5,-2) {$-2$};
+\draw[gray!20, very thin] (-45.5,0) -- (-21.5,0);
+\node[left, font=\footnotesize, text=gray!80!black] at (-45.5,0) {$0$};
+\draw[gray!20, very thin] (-45.5,2) -- (-21.5,2);
+\node[left, font=\footnotesize, text=gray!80!black] at (-45.5,2) {$2$};
+\draw[gray!20, very thin] (-45.5,4) -- (-21.5,4);
+\node[left, font=\footnotesize, text=gray!80!black] at (-45.5,4) {$4$};
+\draw[gray!20, very thin] (-45.5,6) -- (-21.5,6);
+\node[left, font=\footnotesize, text=gray!80!black] at (-45.5,6) {$6$};
+\draw[gray!20, very thin] (-45.5,8) -- (-21.5,8);
+\node[left, font=\footnotesize, text=gray!80!black] at (-45.5,8) {$8$};
+\draw[gray!70] (-45.5,-3) -- (-21.5,-3);
+\draw[gray!70] (-45.5,-3) -- (-45.5,8.5);
+\node[font=\small] at (-33.5,-3) [yshift=-0.65cm] {world $x$};
+\node[font=\small, rotate=90] at (-45.5,2.75) [yshift=0.85cm] {world $y$};
+\draw[rmblue!35!white, line width=2.2pt, line cap=round] (-44.255,-2.069) -- (-41.862,-0.319);
+\draw[rmblue!40!white, line width=2.2pt, line cap=round] (-41.862,-0.319) -- (-38.974,-1.228);
+\draw[rmblue!46!white, line width=2.2pt, line cap=round] (-38.974,-1.228) -- (-36.107,-0.131);
+\draw[rmblue!51!white, line width=2.2pt, line cap=round] (-36.107,-0.131) -- (-33.477,-1.396);
+\draw[rmblue!57!white, line width=2.2pt, line cap=round] (-33.477,-1.396) -- (-31.793,1.127);
+\draw[rmblue!58!white, line width=2.2pt, line cap=round] (-31.793,1.127) -- (-31.314,1.633);
+\draw[rmblue!63!white, line width=2.2pt, line cap=round] (-31.314,1.633) -- (-31.006,4.7);
+\draw[rmblue!69!white, line width=2.2pt, line cap=round] (-31.006,4.7) -- (-29.828,7.516);
+\draw[rmblue!74!white, line width=2.2pt, line cap=round] (-29.828,7.516) -- (-27.284,5.941);
+\draw[rmblue!80!white, line width=2.2pt, line cap=round] (-27.284,5.941) -- (-24.797,3.872);
+\draw[rmblue!86!white, line width=2.2pt, line cap=round] (-24.797,3.872) -- (-25.577,0.891);
+\draw[rmblue!90!white, line width=2.2pt, line cap=round] (-25.577,0.891) -- (-26.583,-1.431);
+\draw[rmblue!96!white, line width=2.2pt, line cap=round] (-26.583,-1.431) -- (-23.796,-0.273);
+\draw[rmblue!100!white, line width=2.2pt, line cap=round] (-23.796,-0.273) -- (-22.704,-2.078);
+\fill[gray!70!black] (-41.862,-0.319) circle (0.09);
+\fill[gray!70!black] (-38.974,-1.228) circle (0.09);
+\fill[gray!70!black] (-36.107,-0.131) circle (0.09);
+\fill[gray!70!black] (-33.477,-1.396) circle (0.09);
+\fill[gray!70!black] (-31.793,1.127) circle (0.09);
+\fill[gray!70!black] (-31.314,1.633) circle (0.09);
+\fill[gray!70!black] (-31.006,4.7) circle (0.09);
+\fill[gray!70!black] (-29.828,7.516) circle (0.09);
+\fill[gray!70!black] (-27.284,5.941) circle (0.09);
+\fill[gray!70!black] (-24.797,3.872) circle (0.09);
+\fill[gray!70!black] (-25.577,0.891) circle (0.09);
+\fill[gray!70!black] (-26.583,-1.431) circle (0.09);
+\fill[gray!70!black] (-23.796,-0.273) circle (0.09);
+\draw[densely dotted, thick] (-30,3) -- (-31.165,3.117);
+\draw[thick] (-31.365,2.917) -- (-30.965,3.317) (-31.365,3.317) -- (-30.965,2.917);
+\fill[rmorange, draw=white] (-30,3) circle (0.25);
+\draw[gray] (-30.3,3.2) -- (-37.2,6.6) node[left, align=left, fill=white, inner sep=1pt, text=black]{pot at $(x,y)$ projects to\\$s=17.2$ u, so $\Phi=k\,s=1.72$};
+\node[above] at (-43.655,-1.769) {start, $s=0$};
+\node[left] at (-23.004,-2.078) {goal, $s=38.8$};
+\end{tikzpicture}}
+\caption{Progress on path1. The pot (orange) is projected onto the
+closest segment of the route; its progress $s$ is the arc length up to that point, and the main
+shaping potential is $k\,s$ with $k=0.1$ (darker blue: further along the route). The search looks only at the segments next to the last one used,
+so the pot doesn't try to project itself through an obstacle to the route on the other side.}
+\label{fig:progress}
+\end{figure}
+
+\paragraph{The reward function} For one action from $s_t$ to $s_{t+1}$,
+\begin{equation}
+r_t = \underbrace{\gamma\,\Phi(s_{t+1}) - \Phi(s_t)}_{\text{potential-based shaping}}
+ + \underbrace{\beta\,\max\!\big(0,\; p_{t+1} - p^{\star}_{t}\big)}_{\text{new best progress}}
+ + R_{\text{goal}}\,\mathbf 1[\text{goal}] - R_{\text{death}}\,\mathbf 1[\text{death}] - c,
+\label{eq:reward}
+\end{equation}
+where $p$ is progress, $p^\star_t$ the best progress so far in the episode, $\beta = 0.2$,
+$R_{\text{goal}}=15$, $R_{\text{death}}=3$ and $c=0.001$ a small cost per step. The potential is
+\begin{equation}
+\Phi(s) = k\Big(p + \alpha\,\frac{\max(0,v_y)^2}{2g}\Big) + k_v\,\mathrm{clip}\big(v_\parallel, -10, 10\big),
+\end{equation}
+with $k = 0.1$, $\alpha=0.7$, $k_v = 0.01$, $g=9.81$, and $v_\parallel$ the pot velocity along the
+local route direction. The second term credits upward speed as the height it will buy, so a good
+launch is rewarded when it happens rather than when the pot lands; the third does the same for speed
+along the route.
+
+Shaping of the form $\gamma\Phi(s')-\Phi(s)$ leaves the optimal policy unchanged, and it cannot be farmed. Going back and forth over the same obstacle earns
+nothing, because the gains and losses telescope. Two of our terms deviate from that guarantee,
+on purpose. (i) The \emph{new-best bonus} pays only the first time each unit of progress is reached in an
+episode; it depends on history, which is why the progress gap is part of the state. (ii) At a terminal state
+we set the potential to at least the goal's on success and to at most $\min(0,\Phi)$ on death, so that
+reaching the goal never looks like a loss and dying never looks better than staying alive.
+
+\section{Agents}
+
+We train and test three different models to identify which model best handles the core gameplay loop. All three are value-based Q-learning agents, with the first two being earlier versions. They are detailed to demonstrate our progression before arriving at the third, the Deep Transformer Q-Network, our current agent.
+
+\subsection{Deep Q-Network} We began with a deep Q-network that sees only the current
+observation: the pot's position, velocity and angular velocity, and the hammer head's position relative
+to the pot. However, with only a deep Q-network, the agent was not able to make notable progress, often getting stuck and unable to climb over the first obstacle.
+
+\subsection{Deep Recurrent Q-Network} The next iteration gave the agent memory. A deep
+recurrent Q-network passes each observation through a recurrent layer (a
+GRU) that carries information from past observations forward, so the agent can use information that is
+not easily extracted from one frame. This version observed only the hammer (its angle, spin, offset and
+contacts), with quantities such as the pot's momentum being inferred from the sequence.
+
+\subsection{Deep Transformer Q-Network} Our current agent also remembers past observations,
+but through attention over a window of the last 16 observations rather than a recurrent layer. It again observes the pot's position and velocity directly (the 12 features of
+Figure~\ref{fig:obs}), so its memory is left for what a single observation cannot show.
+
+The agent learns an action-value function $Q_\theta(\cdot,a)$ by Q-learning with function
+approximation, from a replay buffer of 100{,}000 transitions, with $\varepsilon$-greedy exploration. Table~\ref{tab:hparams} lists the settings.
+
+\begin{table}[!htb]
+\caption{Agent settings, as set in \texttt{agent/config.py}}
+\label{tab:hparams}
+\centering\footnotesize
+\begin{tabular}{@{}ll@{\hspace{2.5em}}ll@{}}
+\toprule
+\multicolumn{2}{@{}l}{Network} & \multicolumn{2}{l@{}}{Learning} \\
+\midrule
+Input & 12 features (Fig.~\ref{fig:obs}) & Discount $\gamma$ & 0.99 \\
+Encoder & linear 128 + LayerNorm + ReLU & Replay buffer & 100{,}000 transitions \\
+Context & 16 steps ($\approx$ 2.6\,s) & Batch & 32 windows of 16 steps \\
+Transformer & 2 blocks, $d=128$, 4 heads & Update every & 4 environment steps \\
+Feed-forward width & 256 (GELU) & Learning starts & 1000 steps \\
+Gating & GTrXL GRU gates & Optimiser & AdamW, lr $10^{-4}$, wd $10^{-4}$ \\
+Positions & learned embedding & Loss & Huber, grad.\ norm clip 1 \\
+Output & 16 Q-values & Target network & hard copy every 1000 updates \\
+Networks & 2 online + 2 target & Double Q & clipped (min of two) \\
+Parameters & 664{,}976 per network & Value rescaling & $h(x)$, $\epsilon=10^{-3}$ \\
+ & & Exploration & $\varepsilon$: 1.0 $\to$ 0.05, exp.\ decay 20k steps \\
+\midrule
+\multicolumn{4}{@{}l}{Reward: $k=0.1$, $\beta=0.2$, $R_{\text{goal}}=15$, $R_{\text{death}}=3$, step cost 0.001; episodes cap at 1000 steps.} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The DTQN agent}
+A DQN maps the current observation to one Q-value per action. Because our
+observation is not the full state, we use a Deep Transformer Q-Network,
+which instead reads the last 16 observations (Figure~\ref{fig:dtqn}). A small causal transformer
+outputs Q-values at every position of that window, and the agent acts on the last one. Because the
+attention is causal, every position is also a valid prediction from a shorter history, so each
+position gets its own training target.
+
+\begin{figure}[!htb]
+\centering
+\begin{tikzpicture}[font=\sffamily\scriptsize, >=Stealth,
+  blk/.style={draw, rounded corners=2pt, minimum width=1.0cm, minimum height=0.5cm, align=center},
+  arr/.style={-{Stealth[length=3pt]}}]
+  \foreach \i/\lab in {0/{o_{t-15}},1/{o_{t-14}},2/{\cdots},3/{o_{t-1}},4/{o_t}} {
+    \node[blk, fill=gray!10] (o\i) at (\i*1.55,0) {$\lab$};
+    \node[blk, fill=blue!8] (e\i) at (\i*1.55,0.9) {embed\\+ pos.};
+    \draw[arr] (o\i) -- (e\i);
+    \node[blk, fill=orange!12] (q\i) at (\i*1.55,3.15) {$Q(\cdot)$\\16 values};
+  }
+  \node[draw, rounded corners=3pt, fill=blue!4, fit=(e0)(e4), yshift=1.15cm, minimum height=0.85cm, inner sep=2pt] (tr) {};
+  \node at (tr) {2 causal Transformer blocks, 4 heads, $d=128$, GRU gating};
+  \foreach \i in {0,...,4} { \draw[arr] (e\i) -- (e\i |- tr.south); \draw[arr] (e\i |- tr.north) -- (q\i); }
+  \node[right=0.25cm of q4, align=left] {act: $\arg\max_a Q(o_{\le t},a)$\\train: TD loss at\\every position};
+  \node[right=0.25cm of o4, align=left] {12 features\\(Fig.~\ref{fig:obs})};
+\end{tikzpicture}
+\caption{The DTQN agent. The last 16 observations go through a shared encoder and a causal
+Transformer; the Q-values at the last position choose the action. During training, every position
+contributes a TD error.}
+\label{fig:dtqn}
+\end{figure}
+
+\paragraph{Clipped double Q-learning} Taking a max over noisy Q-estimates systematically overestimates
+values. We train two Q-networks and use the smaller of their two estimates
+when building targets, which keeps the agent from chasing actions that only look
+good because of noise.
+
+\paragraph{Keeping training stable} Q-learning with a neural network, bootstrapped targets and replayed
+data can diverge. We implement safeguards such as periodically copied target
+networks, a Huber loss, gradient clipping, and the value rescaling of R2D2,
+which compresses the large goal bonus and the small per-step rewards into a range one network can fit.
+
+\subsection{Exploration}
+Exploration is $\varepsilon$-greedy. Two additions handle the long stretches where nothing new
+happens. If 15 episodes pass without the best progress improving by 0.25 units, $\varepsilon$ is raised
+by 0.25 (to at most 0.7) and decays back over 2000 steps. When the agent is trained on several
+sections in a row, it moves to the next section once it has succeeded in 85\% of the last 20 episodes;
+at that point $\varepsilon$ is reset to 1 and the model is saved.
+
+\section{Experiment/Training}
+
+\section{Results}
+
+\section{Discussion and Limitations}
+\end{document}
